@@ -20,6 +20,9 @@ jobs:
         with:
           go-version: '1.25'
 
+      - name: Run Tests
+        run: go test ./...
+
       - name: Build Windows Executables
         run: |
           go build -ldflags="-s -w" -o music.exe .

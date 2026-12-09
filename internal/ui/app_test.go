@@ -168,6 +168,10 @@ func TestIsURLSupportsYtsearch(t *testing.T) {
 }
 
 func TestImportNavigationAndShortcuts(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+
 	app := NewApp()
 
 	// Home -> [7] -> ScreenImport

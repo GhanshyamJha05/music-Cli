@@ -219,6 +219,29 @@ go run .
 | `b` / `Esc` | Back to genres |
 | `h` | Back to Home |
 
+#### Import URL / Liked (`7` from Home, `i` from Playlists)
+
+| Key | Action |
+|-----|--------|
+| `Enter` | Fetch tracks from URL or CSV/JSON file |
+| `Tab` | Cycle browser cookies (`None`, `chrome`, `edge`, `firefox`, `brave`, `cookies.txt`) |
+| `Ctrl+L` | Quick-fill YouTube Music Liked Music (`list=LM`) |
+| `Ctrl+K` | Open YouTube Cookies Setup (paste `Copy as cURL` or `cookies.txt` path) |
+| `Ctrl+O` | Open Spotify Account (OAuth PKCE) setup |
+| `Esc` | Back |
+
+#### Import Preview
+
+| Key | Action |
+|-----|--------|
+| `↑`/`↓` | Navigate tracks |
+| `Space` | Toggle track selection |
+| `a` | Select all / Deselect all |
+| `e` | Edit destination playlist name |
+| `t` | Toggle save to playlist vs. Library only |
+| `Enter` | Import selected tracks |
+| `Esc` | Back |
+
 ---
 
 ## Adding Songs
@@ -255,13 +278,30 @@ Duration: (leave blank — auto-detected)
 
 ### Method 3: Import Playlists & Liked Music by URL
 
+Any **public or unlisted** YouTube, YouTube Music, or Spotify playlist/album/track works **just by pasting the URL** (no login or cookies needed):
+
 1. Press `7` on the home screen (or `i` inside Playlists)
-2. Paste any of the following and press `Enter`:
+2. Paste any URL or file path and press `Enter`:
    - **YouTube / YouTube Music playlist or track**: `https://music.youtube.com/playlist?list=...` or `https://www.youtube.com/playlist?list=...`
-   - **YouTube Music Liked Music**: press `Ctrl+L` to fill `https://music.youtube.com/playlist?list=LM`, then press `Tab` to select browser cookies (`chrome`, `edge`, `firefox`, `brave`, or `~/.music-Cli/cookies.txt`)
-   - **Spotify playlist / album / track**: `https://open.spotify.com/playlist/...` or `https://spotify.link/...` (public links work with no login!)
-   - **Spotify Liked Songs**: paste the path to an Exportify `.csv` or Spotify account export `YourLibrary.json`, or press `Ctrl+O` to connect Spotify via OAuth PKCE
-3. Review/toggle tracks in the preview screen (press `e` to rename the destination playlist) and press `Enter` to import!
+   - **Spotify playlist / album / track**: `https://open.spotify.com/playlist/...` or `https://spotify.link/...` (works with no login!)
+   - **Spotify CSV / JSON export**: paste a local path to an [Exportify](https://exportify.net) `.csv` or Spotify `YourLibrary.json` / `Playlist1.json`
+3. Review/toggle tracks in the preview screen (`Space` to toggle, `e` to rename the playlist) and press `Enter` to import!
+
+#### Importing "Liked Music" (Easiest Ways)
+
+Because `music.youtube.com/playlist?list=LM` and `open.spotify.com/collection/tracks` are private and use the same URL for every user, pick whichever method is easiest for you:
+
+- **Easiest (10 seconds — No Cookies, No DevTools, Just a URL)**:
+  - **YouTube Music**: Open *Liked Music* → tap `⋮` → **Add to playlist** → **New playlist** (set visibility to **Unlisted**) → **Share → Copy link** → paste that URL into `music` (`7`).
+  - **Spotify**: Open *Liked Songs* → `Ctrl+A` → right-click → **Add to playlist** → **New playlist** → **Share → Copy link** → paste that URL into `music` (`7`).
+    *(Note: public Spotify links load up to 100 tracks. For larger Liked Songs libraries, download a 1-click CSV from [Exportify](https://exportify.net) and paste the `.csv` path into `music`.)*
+- **Direct YouTube Music `list=LM` via Cookies**:
+  - **Firefox users**: Press `Ctrl+L` → `Tab` to select `firefox` → `Enter` (Firefox works even while open).
+  - **Chrome / Edge / Brave on Windows** *(browsers lock their cookie DB while open)*:
+    1. Open `music.youtube.com` (signed in) → press `F12` → **Network** tab → press `F5` to reload.
+    2. Right-click any `music.youtube.com` request → **Copy** → **Copy as cURL**.
+    3. In `music` (`7`), press `Ctrl+K`, paste, and press `Enter` (saved once to `~/.music-Cli/cookies.txt`).
+- **Direct Spotify Liked Songs via OAuth PKCE**: Press `Ctrl+O` on the Import screen to connect a Spotify Client ID (`http://127.0.0.1:8888/callback`).
 
 ---
 
@@ -274,7 +314,10 @@ music-Cli/
 │   ├── library/
 │   │   └── library.go               # Song/Playlist model + JSON persistence
 │   ├── online/
-│   │   ├── ytdlp.go                 # YouTube search + download via yt-dlp
+│   │   ├── cookies.go               # YouTube cookies.txt & Copy-as-cURL parser
+│   │   ├── import.go                # YouTube, YT Music, Spotify & CSV/JSON importer
+│   │   ├── spotify_auth.go          # Optional Spotify OAuth PKCE & Web API client
+│   │   ├── ytdlp.go                 # YouTube search, caching & prefetch via yt-dlp
 │   │   └── recommendations.go       # Genre-based recommendations
 │   ├── player/
 │   │   └── player.go                # Audio playback engine (beep)
