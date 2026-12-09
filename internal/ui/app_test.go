@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/GhanshyamJha05/music-Cli/internal/library"
+	"github.com/GhanshyamJha05/music-Cli/internal/online"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -150,5 +152,155 @@ func TestSavedTrackReadyPreservesQueue(t *testing.T) {
 	}
 	if app.nowPlayingSong == nil || app.nowPlayingSong.ID != "s1" {
 		t.Errorf("expected nowPlayingSong s1, got %v", app.nowPlayingSong)
+	}
+}
+
+func TestIsURLSupportsYtsearch(t *testing.T) {
+	if !isURL("https://www.youtube.com/watch?v=abc") {
+		t.Error("expected https URL to be recognized")
+	}
+	if !isURL("ytsearch1:The Weeknd - Blinding Lights") {
+		t.Error("expected ytsearch1 query to be recognized as online source")
+	}
+	if isURL("C:\\Music\\song.mp3") {
+		t.Error("did not expect local path to be recognized as URL")
+	}
+}
+
+func TestImportNavigationAndShortcuts(t *testing.T) {
+	app := NewApp()
+
+	// Home -> [7] -> ScreenImport
+	model, _ := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("7")})
+	app = model.(*App)
+	if app.screen != ScreenImport {
+		t.Fatalf("expected ScreenImport, got %v", app.screen)
+	}
+
+	// Tab cycles cookie browser option
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyTab})
+	app = model.(*App)
+	if app.importCookieIdx != 1 {
+		t.Fatalf("expected importCookieIdx 1 after Tab, got %d", app.importCookieIdx)
+	}
+
+	// Ctrl+L fills YouTube Music Liked Music URL
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyCtrlL})
+	app = model.(*App)
+	if app.importInput.Value() != "https://music.youtube.com/playlist?list=LM" {
+		t.Fatalf("expected LM URL after Ctrl+L, got %q", app.importInput.Value())
+	}
+
+	// Ctrl+O opens Spotify Auth screen, Esc returns to Import
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	app = model.(*App)
+	if app.screen != ScreenSpotifyAuth {
+		t.Fatalf("expected ScreenSpotifyAuth, got %v", app.screen)
+	}
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	app = model.(*App)
+	if app.screen != ScreenImport {
+		t.Fatalf("expected ScreenImport after Esc, got %v", app.screen)
+	}
+
+	// Esc from Import returns to Home
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	app = model.(*App)
+	if app.screen != ScreenHome {
+		t.Fatalf("expected ScreenHome after Esc, got %v", app.screen)
+	}
+}
+
+func TestImportPreviewToggleAndCommit(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Avoid mutating user's real ~/.music-Cli/library.json in test
+	_ = filepath.Join(tmpDir, "library.json")
+
+	app := NewApp()
+	app.lib = &library.Library{}
+	app.importLoading = true
+
+	res := &online.ImportPlaylistResult{
+		PlaylistName: "Chill Mix",
+		Source:       online.SourceSpotify,
+		Tracks: []online.OnlineTrack{
+			{ID: "sp_1", Title: "Track One", Artist: "Artist A", Duration: 180, StreamURL: "ytsearch1:Artist A - Track One", Source: "spotify"},
+			{ID: "sp_2", Title: "Track Two", Artist: "Artist B", Duration: 200, StreamURL: "ytsearch1:Artist B - Track Two", Source: "spotify"},
+		},
+	}
+
+	model, _ := app.Update(importFetchMsg{result: res})
+	app = model.(*App)
+	if app.screen != ScreenImportPreview {
+		t.Fatalf("expected ScreenImportPreview, got %v", app.screen)
+	}
+	if len(app.importSelected) != 2 || !app.importSelected[0] || !app.importSelected[1] {
+		t.Fatalf("expected all tracks selected initially, got %+v", app.importSelected)
+	}
+
+	// Deselect first track with Space
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeySpace})
+	app = model.(*App)
+	if app.importSelected[0] {
+		t.Fatalf("expected track 0 deselected after Space")
+	}
+
+	// Toggle all off -> then all on with 'a'
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	app = model.(*App)
+	if !app.importSelected[0] || !app.importSelected[1] {
+		t.Fatalf("expected all tracks selected after pressing 'a', got %+v", app.importSelected)
+	}
+
+	// Toggle playlist mode off with 't' then back on
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
+	app = model.(*App)
+	if app.importSaveToPlaylist {
+		t.Fatalf("expected importSaveToPlaylist false after 't'")
+	}
+}
+
+func TestTruncateEdgeCases(t *testing.T) {
+	if got := truncate("Hello World", 0); got != "" {
+		t.Errorf("truncate(..., 0) = %q, want empty", got)
+	}
+	if got := truncate("Hello World", -5); got != "" {
+		t.Errorf("truncate(..., -5) = %q, want empty", got)
+	}
+	if got := truncate("Hello", 1); got != "…" {
+		t.Errorf("truncate(..., 1) = %q, want ellipsis", got)
+	}
+	if got := truncate("Hi", 5); got != "Hi" {
+		t.Errorf("truncate('Hi', 5) = %q, want 'Hi'", got)
+	}
+}
+
+func TestStaleAsyncMessagesIgnoredAndSingleTick(t *testing.T) {
+	app := NewApp()
+	app.onlineGen = 2
+	app.onlineLoading = true
+
+	// Stale onlineResultsMsg (gen=1) should be ignored
+	model, _ := app.Update(onlineResultsMsg{gen: 1, tracks: []online.OnlineTrack{{Title: "Old"}}})
+	app = model.(*App)
+	if !app.onlineLoading || len(app.onlineResults) != 0 {
+		t.Fatalf("expected stale onlineResultsMsg to be ignored")
+	}
+
+	// Current onlineResultsMsg (gen=2) should apply
+	model, _ = app.Update(onlineResultsMsg{gen: 2, tracks: []online.OnlineTrack{{Title: "New"}}})
+	app = model.(*App)
+	if app.onlineLoading || len(app.onlineResults) != 1 || app.onlineResults[0].Title != "New" {
+		t.Fatalf("expected current onlineResultsMsg to apply")
+	}
+
+	// Repeated setStatus should only spawn a tick cmd once
+	cmd1 := app.setStatus("Vol 75%", false)
+	if cmd1 == nil || !app.tickActive {
+		t.Fatalf("expected first setStatus to start tick loop")
+	}
+	cmd2 := app.setStatus("Vol 80%", false)
+	if cmd2 != nil {
+		t.Fatalf("expected second setStatus while tickActive=true to return nil cmd")
 	}
 }

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -18,12 +19,14 @@ import (
 
 // onlineResultsMsg carries results back from a goroutine search
 type onlineResultsMsg struct {
+	gen    uint64
 	tracks []online.OnlineTrack
 	err    error
 }
 
 // onlinePlayReadyMsg signals a yt-dlp download is done
 type onlinePlayReadyMsg struct {
+	gen      uint64
 	tempPath string
 	track    online.OnlineTrack
 	err      error
@@ -31,6 +34,7 @@ type onlinePlayReadyMsg struct {
 
 // recResultsMsg carries recommended genre results separately
 type recResultsMsg struct {
+	gen    uint64
 	tracks []online.OnlineTrack
 	err    error
 }
@@ -40,9 +44,22 @@ type songFinishedMsg struct{}
 
 // savedTrackReadyMsg signals a saved online track has been re-downloaded
 type savedTrackReadyMsg struct {
+	gen      uint64
 	tempPath string
 	song     library.Song
 	err      error
+}
+
+// importFetchMsg carries extracted tracks from a YouTube / YT Music / Spotify URL or file.
+type importFetchMsg struct {
+	gen    uint64
+	result *online.ImportPlaylistResult
+	err    error
+}
+
+// spotifyAuthDoneMsg signals completion of the Spotify OAuth PKCE flow.
+type spotifyAuthDoneMsg struct {
+	err error
 }
 
 func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -56,8 +73,10 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if a.needsTick() {
+			a.tickActive = true
 			return a, tickCmd()
 		}
+		a.tickActive = false
 		return a, nil
 
 	case songFinishedMsg:
@@ -67,12 +86,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case savedTrackReadyMsg:
+		if msg.gen != a.playGen {
+			return a, nil // superseded by Stop or a newer play request
+		}
 		a.onlineLoading = false
 		a.recLoading = false
 		if msg.err != nil {
+			a.nowPlayingSong = nil
 			return a, a.setStatus("Download error: "+msg.err.Error(), true)
 		}
-		if err := a.pl.PlayTempFile(msg.tempPath); err != nil {
+		if err := a.pl.PlayCachedFile(msg.tempPath); err != nil {
+			a.nowPlayingSong = nil
 			return a, a.setStatus("Playback error: "+err.Error(), true)
 		}
 		s := msg.song
@@ -82,14 +106,31 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.queueIndex = 0
 		}
 		a.screen = ScreenNowPlaying
-		return a, tickCmd()
+		a.prefetchNextTrack()
+		return a, a.ensureTick()
 
 	case tea.WindowSizeMsg:
 		a.width = msg.Width
 		a.height = msg.Height
+		inputW := msg.Width - 10
+		if inputW < 20 {
+			inputW = 20
+		}
+		if inputW > 100 {
+			inputW = 100
+		}
+		a.searchInput.Width = inputW
+		a.onlineInput.Width = inputW
+		a.importInput.Width = inputW
+		a.createPLInput.Width = inputW
+		a.importPLNameInput.Width = inputW
+		a.spotifyClientIDInput.Width = inputW
 		return a, nil
 
 	case onlineResultsMsg:
+		if msg.gen != a.onlineGen {
+			return a, nil
+		}
 		a.onlineLoading = false
 		if msg.err != nil {
 			a.onlineErr = msg.err.Error()
@@ -101,6 +142,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case recResultsMsg:
+		if msg.gen != a.recGen {
+			return a, nil
+		}
 		a.recLoading = false
 		if msg.err != nil {
 			a.recErr = msg.err.Error()
@@ -112,22 +156,48 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case onlinePlayReadyMsg:
+		if msg.gen != a.playGen {
+			return a, nil
+		}
 		a.onlineLoading = false
 		a.recLoading = false
 		if msg.err != nil {
 			return a, a.setStatus("Play error: "+msg.err.Error(), true)
 		}
-		var playErr error
-		playErr = a.pl.PlayTempFile(msg.tempPath)
-		if playErr != nil {
-			return a, a.setStatus("Play error: "+playErr.Error(), true)
+		if err := a.pl.PlayCachedFile(msg.tempPath); err != nil {
+			return a, a.setStatus("Play error: "+err.Error(), true)
 		}
 		s := online.TrackToSong(msg.track)
 		a.nowPlayingSong = &s
 		a.queueSongs = []library.Song{s}
 		a.queueIndex = 0
 		a.screen = ScreenNowPlaying
-		return a, tickCmd()
+		return a, a.ensureTick()
+
+	case importFetchMsg:
+		if !a.importLoading || msg.gen != a.importGen {
+			return a, nil // cancelled or superseded
+		}
+		a.importLoading = false
+		if msg.err != nil {
+			a.importErr = msg.err.Error()
+			a.importInput.Focus()
+			return a, nil
+		}
+		a.populateImportPreview(msg.result)
+		return a, nil
+
+	case spotifyAuthDoneMsg:
+		a.spotifyAuthLoading = false
+		a.spotifyAuthCancel = nil
+		if msg.err != nil {
+			a.spotifyAuthErr = msg.err.Error()
+			return a, nil
+		}
+		a.spotifyAuthErr = ""
+		a.screen = ScreenImport
+		a.importInput.Focus()
+		return a, a.setStatus("Spotify connected! Paste Liked Songs or playlist URL", false)
 
 	case tea.KeyMsg:
 		return a.handleKey(msg)
@@ -170,6 +240,12 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.updateOnlineResults(key)
 	case ScreenRecommended:
 		return a.updateRecommended(key)
+	case ScreenImport:
+		return a.updateImport(msg)
+	case ScreenImportPreview:
+		return a.updateImportPreview(msg)
+	case ScreenSpotifyAuth:
+		return a.updateSpotifyAuth(msg)
 	}
 	return a, nil
 }
@@ -214,6 +290,8 @@ func (a *App) updateHome(key string) (tea.Model, tea.Cmd) {
 		a.recResults = nil
 		a.recErr = ""
 		a.recLoading = false
+	case "7":
+		a.openImportScreen(ScreenHome)
 	case "n":
 		if a.nowPlayingSong != nil {
 			a.prevScreen = ScreenHome
@@ -278,11 +356,7 @@ func (a *App) updateLibrary(key string) (tea.Model, tea.Cmd) {
 		}
 		return a, a.setStatus("Resumed", false)
 	case "s":
-		a.pl.Stop()
-		a.nowPlayingSong = nil
-		a.queueSongs = nil
-		a.queueIndex = 0
-		return a, a.setStatus("Stopped", false)
+		return a, a.stopPlayback()
 	case "plus", "=", "+":
 		a.pl.VolumeUp()
 		pct := int(math.Round(a.pl.GetVolume() * 100))
@@ -402,7 +476,7 @@ func (a *App) updatePlaylists(key string) (tea.Model, tea.Cmd) {
 		}
 	case "enter":
 		if len(pls) > 0 && a.playlistCursor < len(pls) {
-			a.activePlaylist = &a.lib.Playlists[a.playlistCursor]
+			a.activePlaylistID = pls[a.playlistCursor].ID
 			a.playlistDetCursor = 0
 			a.screen = ScreenPlaylistDetail
 		}
@@ -410,6 +484,8 @@ func (a *App) updatePlaylists(key string) (tea.Model, tea.Cmd) {
 		a.screen = ScreenCreatePlaylist
 		a.createPLInput.SetValue("")
 		a.createPLInput.Focus()
+	case "i":
+		a.openImportScreen(ScreenPlaylists)
 	case "d":
 		if len(pls) > 0 && a.playlistCursor < len(pls) {
 			if _, err := a.lib.DeletePlaylist(pls[a.playlistCursor].ID); err != nil {
@@ -434,11 +510,13 @@ func (a *App) updatePlaylists(key string) (tea.Model, tea.Cmd) {
 // ── Playlist Detail ───────────────────────────────────────────────────────────
 
 func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
-	if a.activePlaylist == nil {
+	pl, ok := a.lib.FindPlaylistByID(a.activePlaylistID)
+	if !ok {
+		a.activePlaylistID = ""
 		a.screen = ScreenPlaylists
 		return a, nil
 	}
-	songs := a.lib.GetPlaylistSongs(a.activePlaylist.ID)
+	songs := a.lib.GetPlaylistSongs(pl.ID)
 	switch key {
 	case "up", "k":
 		if a.playlistDetCursor > 0 {
@@ -464,14 +542,14 @@ func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
 		}
 	case "K", "ctrl+up":
 		if a.playlistDetCursor > 0 && len(songs) > 1 {
-			if a.lib.MovePlaylistSong(a.activePlaylist.ID, a.playlistDetCursor, a.playlistDetCursor-1) {
+			if a.lib.MovePlaylistSong(pl.ID, a.playlistDetCursor, a.playlistDetCursor-1) {
 				a.playlistDetCursor--
 				return a, a.setStatus("Moved up", false)
 			}
 		}
 	case "J", "ctrl+down":
 		if a.playlistDetCursor < len(songs)-1 && len(songs) > 1 {
-			if a.lib.MovePlaylistSong(a.activePlaylist.ID, a.playlistDetCursor, a.playlistDetCursor+1) {
+			if a.lib.MovePlaylistSong(pl.ID, a.playlistDetCursor, a.playlistDetCursor+1) {
 				a.playlistDetCursor++
 				return a, a.setStatus("Moved down", false)
 			}
@@ -483,11 +561,7 @@ func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
 		}
 		return a, a.setStatus("Resumed", false)
 	case "s":
-		a.pl.Stop()
-		a.nowPlayingSong = nil
-		a.queueSongs = nil
-		a.queueIndex = 0
-		return a, a.setStatus("Stopped", false)
+		return a, a.stopPlayback()
 	case "plus", "=", "+":
 		a.pl.VolumeUp()
 		pct := int(math.Round(a.pl.GetVolume() * 100))
@@ -510,10 +584,10 @@ func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
 		}
 	case "d":
 		if len(songs) > 0 {
-			if _, err := a.lib.RemoveFromPlaylist(a.activePlaylist.ID, songs[a.playlistDetCursor].ID); err != nil {
+			if _, err := a.lib.RemoveFromPlaylist(pl.ID, songs[a.playlistDetCursor].ID); err != nil {
 				return a, a.setStatus("Remove error: "+err.Error(), true)
 			}
-			remaining := a.lib.GetPlaylistSongs(a.activePlaylist.ID)
+			remaining := a.lib.GetPlaylistSongs(pl.ID)
 			if a.playlistDetCursor >= len(remaining) && a.playlistDetCursor > 0 {
 				a.playlistDetCursor--
 			}
@@ -539,13 +613,9 @@ func (a *App) updateNowPlaying(key string) (tea.Model, tea.Cmd) {
 		if a.pl.IsPaused() {
 			return a, a.setStatus("Paused", false)
 		}
-		return a, tea.Batch(a.setStatus("Resumed", false), tickCmd())
+		return a, a.setStatus("Resumed", false)
 	case "s":
-		a.pl.Stop()
-		a.nowPlayingSong = nil
-		a.queueSongs = nil
-		a.queueIndex = 0
-		return a, a.setStatus("Stopped", false)
+		return a, a.stopPlayback()
 	case ">", "tab":
 		return a, a.advanceQueue()
 	case "<", "shift+tab":
@@ -740,18 +810,46 @@ func (a *App) playFromList(songs []library.Song, idx int) tea.Cmd {
 	return a.playCurrent()
 }
 
+func (a *App) stopPlayback() tea.Cmd {
+	a.playGen++
+	a.onlineLoading = false
+	a.recLoading = false
+	a.pl.Stop()
+	a.nowPlayingSong = nil
+	a.queueSongs = nil
+	a.queueIndex = 0
+	return a.setStatus("Stopped", false)
+}
+
+func (a *App) prefetchNextTrack() {
+	nextIdx := a.queueIndex + 1
+	if nextIdx >= len(a.queueSongs) {
+		if a.loopMode == LoopAll && len(a.queueSongs) > 1 {
+			nextIdx = 0
+		} else {
+			return
+		}
+	}
+	next := a.queueSongs[nextIdx]
+	if isURL(next.FilePath) {
+		go online.PrefetchTrack(next.FilePath)
+	}
+}
+
 func (a *App) playCurrent() tea.Cmd {
 	if a.queueIndex < 0 || a.queueIndex >= len(a.queueSongs) {
 		return nil
 	}
+	a.playGen++
+	gen := a.playGen
 	song := a.queueSongs[a.queueIndex]
 
-	// Detect if this is a saved online track (URL instead of local file)
+	// Detect if this is a saved online track (URL or ytsearch query)
 	if isURL(song.FilePath) {
 		a.onlineLoading = true
 		s := song
 		return func() tea.Msg {
-			return reDownloadSavedTrack(s)
+			return reDownloadSavedTrack(gen, s)
 		}
 	}
 
@@ -767,25 +865,29 @@ func (a *App) playCurrent() tea.Cmd {
 	}
 	cp := song
 	a.nowPlayingSong = &cp
-	return tickCmd()
+	a.prefetchNextTrack()
+	return a.ensureTick()
 }
 
-// isURL checks if a path is a web URL
+// isURL checks if a path is a web URL or ytsearch query.
 func isURL(path string) bool {
-	lower := strings.ToLower(path)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	lower := strings.ToLower(strings.TrimSpace(path))
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "ytsearch1:") ||
+		strings.HasPrefix(lower, "ytsearch:")
 }
 
 // reDownloadSavedTrack downloads a saved online track via yt-dlp
-func reDownloadSavedTrack(song library.Song) savedTrackReadyMsg {
+func reDownloadSavedTrack(gen uint64, song library.Song) savedTrackReadyMsg {
 	if err := online.CheckDeps(); err != nil {
-		return savedTrackReadyMsg{err: err}
+		return savedTrackReadyMsg{gen: gen, err: err}
 	}
 	path, err := online.YtdlpDownloadTemp(song.FilePath)
 	if err != nil {
-		return savedTrackReadyMsg{err: err}
+		return savedTrackReadyMsg{gen: gen, err: err}
 	}
-	return savedTrackReadyMsg{tempPath: path, song: song}
+	return savedTrackReadyMsg{gen: gen, tempPath: path, song: song}
 }
 
 // validateAudioPath checks that a file path is a local file with a valid
@@ -886,12 +988,20 @@ func (a *App) updateOnlineSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if q == "" {
 			return a, nil
 		}
+		// If user pasted a playlist / track URL or CSV/JSON export path, route straight to Import
+		if online.LooksLikeImportURL(q) {
+			a.openImportScreen(ScreenOnlineSearch)
+			a.importInput.SetValue(q)
+			return a, a.startImportFetch(q)
+		}
+		a.onlineGen++
+		gen := a.onlineGen
 		a.onlineLoading = true
 		a.onlineErr = ""
 		a.onlineResults = nil
 		a.screen = ScreenOnlineResults
 		return a, func() tea.Msg {
-			return doOnlineSearch(q)
+			return doOnlineSearch(gen, q)
 		}
 	default:
 		var cmd tea.Cmd
@@ -901,12 +1011,12 @@ func (a *App) updateOnlineSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // doOnlineSearch runs in a goroutine and returns onlineResultsMsg
-func doOnlineSearch(query string) tea.Msg {
+func doOnlineSearch(gen uint64, query string) tea.Msg {
 	tracks, err := online.YtdlpSearch(query, 10)
 	if err != nil {
-		return onlineResultsMsg{err: err}
+		return onlineResultsMsg{gen: gen, err: err}
 	}
-	return onlineResultsMsg{tracks: tracks}
+	return onlineResultsMsg{gen: gen, tracks: tracks}
 }
 
 // ── Online Results ────────────────────────────────────────────────────────────
@@ -914,6 +1024,8 @@ func doOnlineSearch(query string) tea.Msg {
 func (a *App) updateOnlineResults(key string) (tea.Model, tea.Cmd) {
 	if a.onlineLoading {
 		if key == "esc" || key == "h" {
+			a.onlineGen++
+			a.playGen++
 			a.onlineLoading = false
 			a.screen = ScreenOnlineSearch
 		}
@@ -934,10 +1046,12 @@ func (a *App) updateOnlineResults(key string) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		track := a.onlineResults[a.onlineCursor]
+		a.playGen++
+		gen := a.playGen
 		a.onlineLoading = true
 		a.prevScreen = ScreenOnlineResults
 		return a, func() tea.Msg {
-			return playOnlineTrack(track)
+			return playOnlineTrack(gen, track)
 		}
 	case "s", "a":
 		if len(a.onlineResults) > 0 && a.onlineCursor < len(a.onlineResults) {
@@ -963,9 +1077,9 @@ func (a *App) updateOnlineResults(key string) (tea.Model, tea.Cmd) {
 }
 
 // playOnlineTrack downloads via yt-dlp and returns an onlinePlayReadyMsg
-func playOnlineTrack(track online.OnlineTrack) tea.Msg {
+func playOnlineTrack(gen uint64, track online.OnlineTrack) tea.Msg {
 	path, err := online.YtdlpDownloadTemp(track.StreamURL)
-	return onlinePlayReadyMsg{tempPath: path, track: track, err: err}
+	return onlinePlayReadyMsg{gen: gen, tempPath: path, track: track, err: err}
 }
 
 // ── Recommended ───────────────────────────────────────────────────────────────
@@ -977,6 +1091,8 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 	if a.recActiveGenre != nil {
 		if a.recLoading {
 			if key == "esc" || key == "h" {
+				a.recGen++
+				a.playGen++
 				a.recLoading = false
 				a.recActiveGenre = nil
 			}
@@ -994,10 +1110,12 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 		case "enter":
 			if len(a.recResults) > 0 && a.recResCursor < len(a.recResults) {
 				track := a.recResults[a.recResCursor]
+				a.playGen++
+				gen := a.playGen
 				a.recLoading = true
 				a.prevScreen = ScreenRecommended
 				return a, func() tea.Msg {
-					return playOnlineTrack(track)
+					return playOnlineTrack(gen, track)
 				}
 			}
 		case "s", "a":
@@ -1041,6 +1159,8 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		g := genres[a.recCursor]
+		a.recGen++
+		gen := a.recGen
 		a.recActiveGenre = &online.Genres[a.recCursor]
 		a.recLoading = true
 		a.recErr = ""
@@ -1048,7 +1168,7 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 		a.recResCursor = 0
 		return a, func() tea.Msg {
 			tracks, err := online.RecommendedSearch(g)
-			return recResultsMsg{tracks: tracks, err: err}
+			return recResultsMsg{gen: gen, tracks: tracks, err: err}
 		}
 	case "n":
 		if a.nowPlayingSong != nil {
@@ -1059,4 +1179,304 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 		a.screen = ScreenHome
 	}
 	return a, nil
+}
+
+// ── Import URL / Playlist / Liked Music ──────────────────────────────────────
+
+var cookieBrowserOptions = []string{"", "chrome", "edge", "firefox", "brave", "opera", "vivaldi", "cookies.txt"}
+
+func (a *App) openImportScreen(returnTo Screen) {
+	a.importReturnScreen = returnTo
+	a.importErr = ""
+	a.importLoading = false
+	a.importResult = nil
+	a.importSelected = nil
+	a.importAlreadySaved = nil
+	a.importEditingPLName = false
+	a.importInput.SetValue("")
+	a.importInput.Focus()
+	a.screen = ScreenImport
+}
+
+func (a *App) currentCookieLabel() string {
+	opt := cookieBrowserOptions[a.importCookieIdx%len(cookieBrowserOptions)]
+	switch opt {
+	case "":
+		return "None (public URLs)"
+	case "cookies.txt":
+		if online.DefaultCookiesFile() != "" {
+			return "cookies.txt (found)"
+		}
+		return "cookies.txt (place at ~/.music-Cli/cookies.txt)"
+	default:
+		return opt + " (browser cookies)"
+	}
+}
+
+func (a *App) currentImportOptions() (online.ImportOptions, error) {
+	opt := cookieBrowserOptions[a.importCookieIdx%len(cookieBrowserOptions)]
+	if opt == "cookies.txt" {
+		p := online.DefaultCookiesFile()
+		if p == "" {
+			return online.ImportOptions{}, fmt.Errorf("cookies.txt not found — export it to ~/.music-Cli/cookies.txt or press Tab for a browser")
+		}
+		return online.ImportOptions{CookiesFile: p}, nil
+	}
+	return online.ImportOptions{CookieBrowser: opt}, nil
+}
+
+func (a *App) startImportFetch(rawInput string) tea.Cmd {
+	opts, err := a.currentImportOptions()
+	if err != nil {
+		a.importErr = err.Error()
+		return nil
+	}
+	a.importGen++
+	gen := a.importGen
+	a.importLoading = true
+	a.importErr = ""
+	a.importInput.Blur()
+	return func() tea.Msg {
+		res, err := online.ImportFromInput(rawInput, opts)
+		return importFetchMsg{gen: gen, result: res, err: err}
+	}
+}
+
+func (a *App) populateImportPreview(res *online.ImportPlaylistResult) {
+	a.importResult = res
+	n := len(res.Tracks)
+	a.importSelected = make([]bool, n)
+	a.importAlreadySaved = make([]bool, n)
+	for i, t := range res.Tracks {
+		a.importSelected[i] = true
+		if a.lib.SongExists(t.StreamURL, t.Title, t.Artist) {
+			a.importAlreadySaved[i] = true
+		}
+	}
+	a.importCursor = 0
+	a.importPLNameInput.SetValue(res.PlaylistName)
+	a.importPLNameInput.Blur()
+	a.importEditingPLName = false
+	a.importSaveToPlaylist = n > 1 || res.Source == online.SourceSpotify || res.Source == online.SourceFile
+	a.screen = ScreenImportPreview
+}
+
+func (a *App) updateImport(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if a.importLoading {
+		if key == "esc" {
+			a.importLoading = false
+			a.importInput.Focus()
+		}
+		return a, nil
+	}
+
+	switch key {
+	case "esc":
+		back := a.importReturnScreen
+		if back == ScreenNone {
+			back = ScreenHome
+		}
+		a.screen = back
+		return a, nil
+	case "tab":
+		a.importCookieIdx = (a.importCookieIdx + 1) % len(cookieBrowserOptions)
+		a.importErr = ""
+		return a, nil
+	case "ctrl+l":
+		a.importInput.SetValue("https://music.youtube.com/playlist?list=LM")
+		a.importInput.CursorEnd()
+		a.importInput.Focus()
+		if a.importCookieIdx == 0 {
+			a.importCookieIdx = 1 // default to chrome
+		}
+		a.importErr = ""
+		return a, a.setStatus("Filled YT Music Liked Music — press Tab to change browser, Enter to fetch", false)
+	case "ctrl+o":
+		a.spotifyAuthErr = ""
+		a.spotifyAuthLoading = false
+		a.spotifyClientIDInput.Focus()
+		a.screen = ScreenSpotifyAuth
+		return a, nil
+	case "enter":
+		q := strings.TrimSpace(a.importInput.Value())
+		if q == "" {
+			a.importErr = "Paste a YouTube, YouTube Music, or Spotify URL (or CSV/JSON file path)"
+			return a, nil
+		}
+		return a, a.startImportFetch(q)
+	}
+
+	var cmd tea.Cmd
+	a.importInput, cmd = a.importInput.Update(msg)
+	return a, cmd
+}
+
+func (a *App) updateImportPreview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	if a.importResult == nil {
+		a.screen = ScreenImport
+		a.importInput.Focus()
+		return a, nil
+	}
+
+	if a.importEditingPLName {
+		switch key {
+		case "enter", "esc":
+			a.importEditingPLName = false
+			a.importPLNameInput.Blur()
+			return a, nil
+		}
+		var cmd tea.Cmd
+		a.importPLNameInput, cmd = a.importPLNameInput.Update(msg)
+		return a, cmd
+	}
+
+	tracks := a.importResult.Tracks
+	switch key {
+	case "up", "k":
+		if a.importCursor > 0 {
+			a.importCursor--
+		}
+	case "down", "j":
+		if a.importCursor < len(tracks)-1 {
+			a.importCursor++
+		}
+	case " ":
+		if len(tracks) > 0 && a.importCursor < len(a.importSelected) {
+			a.importSelected[a.importCursor] = !a.importSelected[a.importCursor]
+		}
+	case "a":
+		allSelected := true
+		for _, sel := range a.importSelected {
+			if !sel {
+				allSelected = false
+				break
+			}
+		}
+		target := !allSelected
+		for i := range a.importSelected {
+			a.importSelected[i] = target
+		}
+	case "e":
+		a.importSaveToPlaylist = true
+		a.importEditingPLName = true
+		a.importPLNameInput.Focus()
+	case "t":
+		a.importSaveToPlaylist = !a.importSaveToPlaylist
+	case "enter":
+		var inputs []library.SongInput
+		for i, t := range tracks {
+			if i < len(a.importSelected) && a.importSelected[i] {
+				inputs = append(inputs, library.SongInput{
+					Title:    t.Title,
+					Artist:   t.Artist,
+					Album:    t.Album,
+					Genre:    online.TrackGenre(t),
+					FilePath: t.StreamURL,
+					Duration: t.Duration,
+				})
+			}
+		}
+		if len(inputs) == 0 {
+			return a, a.setStatus("Select at least one track to import", true)
+		}
+
+		plName := strings.TrimSpace(a.importPLNameInput.Value())
+		if plName == "" {
+			plName = a.importResult.PlaylistName
+		}
+		res, err := a.lib.ImportBatch(plName, a.importSaveToPlaylist, inputs)
+		if err != nil {
+			return a, a.setStatus("Import error: "+err.Error(), true)
+		}
+
+		var status string
+		if a.importSaveToPlaylist && res.Playlist != nil {
+			status = fmt.Sprintf("Imported %d new tracks into '%s'", res.AddedCount, res.Playlist.Name)
+			if res.SkippedCount > 0 {
+				status += fmt.Sprintf(" (%d already in library)", res.SkippedCount)
+			}
+			a.activePlaylistID = res.Playlist.ID
+			a.playlistDetCursor = 0
+			a.screen = ScreenPlaylistDetail
+		} else {
+			status = fmt.Sprintf("Imported %d new tracks to library", res.AddedCount)
+			if res.SkippedCount > 0 {
+				status += fmt.Sprintf(" (%d already in library)", res.SkippedCount)
+			}
+			a.screen = ScreenLibrary
+			if len(a.lib.Songs) > 0 {
+				a.libCursor = len(a.lib.Songs) - 1
+			}
+		}
+		a.importResult = nil
+		return a, a.setStatus(status, false)
+	case "esc", "h":
+		a.screen = ScreenImport
+		a.importInput.Focus()
+	}
+	return a, nil
+}
+
+// ── Spotify OAuth Screen ─────────────────────────────────────────────────────
+
+func (a *App) updateSpotifyAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if a.spotifyAuthLoading {
+		if key == "esc" {
+			if a.spotifyAuthCancel != nil {
+				a.spotifyAuthCancel()
+			}
+			a.spotifyAuthLoading = false
+			a.spotifyAuthErr = "Cancelled"
+		}
+		return a, nil
+	}
+
+	if online.HasSpotifyAuth() {
+		switch key {
+		case "enter":
+			// Fetch Spotify Liked Songs immediately
+			a.importInput.SetValue("https://open.spotify.com/collection/tracks")
+			a.screen = ScreenImport
+			return a, a.startImportFetch("https://open.spotify.com/collection/tracks")
+		case "d":
+			_ = online.ClearSpotifyAuth()
+			return a, a.setStatus("Disconnected Spotify account", false)
+		case "esc", "h":
+			a.screen = ScreenImport
+			a.importInput.Focus()
+			return a, nil
+		}
+		return a, nil
+	}
+
+	switch key {
+	case "esc":
+		a.screen = ScreenImport
+		a.importInput.Focus()
+		return a, nil
+	case "enter":
+		cid := strings.TrimSpace(a.spotifyClientIDInput.Value())
+		if cid == "" {
+			a.spotifyAuthErr = "Enter a Spotify Client ID (or press Esc to paste a public URL or Exportify CSV)"
+			return a, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		a.spotifyAuthCancel = cancel
+		a.spotifyAuthLoading = true
+		a.spotifyAuthErr = ""
+		return a, func() tea.Msg {
+			defer cancel()
+			_, err := online.StartSpotifyPKCE(ctx, cid)
+			return spotifyAuthDoneMsg{err: err}
+		}
+	}
+
+	var cmd tea.Cmd
+	a.spotifyClientIDInput, cmd = a.spotifyClientIDInput.Update(msg)
+	return a, cmd
 }

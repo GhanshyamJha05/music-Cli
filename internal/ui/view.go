@@ -38,6 +38,12 @@ func (a *App) View() string {
 		b.WriteString(a.viewOnlineResults())
 	case ScreenRecommended:
 		b.WriteString(a.viewRecommended())
+	case ScreenImport:
+		b.WriteString(a.viewImport())
+	case ScreenImportPreview:
+		b.WriteString(a.viewImportPreview())
+	case ScreenSpotifyAuth:
+		b.WriteString(a.viewSpotifyAuth())
 	}
 
 	// Sticky Mini-player for screens other than Home and NowPlaying
@@ -75,6 +81,7 @@ func (a *App) viewHome() string {
 		{"4", "Add Song", "Add a new song to your library"},
 		{"5", "Online Browse", "Search YouTube and stream"},
 		{"6", "Recommended", "Curated picks by genre — Pop, Lo-Fi, Funk & more"},
+		{"7", "Import URL / Liked", "Import YouTube, YT Music, or Spotify playlists & liked"},
 	}
 
 	for _, m := range menu {
@@ -225,7 +232,7 @@ func (a *App) viewPlaylists() string {
 	b.WriteString("\n")
 	b.WriteString(renderHints([]hint{
 		{"↑/↓", "navigate"}, {"enter", "open"}, {"c", "create"},
-		{"d", "delete"}, {"h", "back"},
+		{"i", "import URL"}, {"d", "delete"}, {"h", "back"},
 	}))
 	return b.String()
 }
@@ -234,14 +241,14 @@ func (a *App) viewPlaylists() string {
 
 func (a *App) viewPlaylistDetail() string {
 	var b strings.Builder
-	if a.activePlaylist == nil {
+	pl, ok := a.lib.FindPlaylistByID(a.activePlaylistID)
+	if !ok {
 		b.WriteString(dimItemStyle.Render("  No playlist selected.") + "\n")
 		b.WriteString(renderHints([]hint{{"h", "back"}}))
 		return b.String()
 	}
-	name := a.activePlaylist.Name
-	b.WriteString(titleStyle.Render("≡  "+name) + "\n")
-	songs := a.lib.GetPlaylistSongs(a.activePlaylist.ID)
+	b.WriteString(titleStyle.Render("≡  "+pl.Name) + "\n")
+	songs := a.lib.GetPlaylistSongs(pl.ID)
 	b.WriteString(subtitleStyle.Render(fmt.Sprintf("  %d songs", len(songs))) + "\n\n")
 
 	if len(songs) == 0 {
@@ -333,7 +340,11 @@ func (a *App) viewNowPlaying() string {
 
 	row := lipgloss.JoinHorizontal(lipgloss.Top, art, "   ", info.String())
 	b.WriteString(boxStyle.Render(row) + "\n\n")
-	b.WriteString("  " + stateStr + "\n\n")
+	b.WriteString("  " + stateStr)
+	if a.onlineLoading {
+		b.WriteString("   " + warningStyle.Render("⠋ Loading track via yt-dlp..."))
+	}
+	b.WriteString("\n\n")
 	b.WriteString(lipgloss.NewStyle().Foreground(lightBlue).Render(progressLine) + "\n\n")
 	b.WriteString(volBar + "\n\n")
 
@@ -462,13 +473,13 @@ func (a *App) renderSongList(songs []library.Song, cursor int, nowPlaying *libra
 
 	header := fmt.Sprintf("  %-*s %-*s %-*s %*s",
 		titleW, "TITLE", artistW, "ARTIST", albumW, "ALBUM", durW, "TIME")
-	b.WriteString(lipgloss.NewStyle().Foreground(gray).Bold(true).Render(header) + "\n")
+	b.WriteString(tableHeaderStyle.Render(header) + "\n")
 
 	dividerW := termWidth
 	if dividerW > 120 {
 		dividerW = 120
 	}
-	b.WriteString(lipgloss.NewStyle().Foreground(darkGray).Render(strings.Repeat("─", dividerW)) + "\n")
+	b.WriteString(dividerStyle.Render(strings.Repeat("─", dividerW)) + "\n")
 
 	if len(songs) == 0 {
 		return b.String()
@@ -518,7 +529,7 @@ func (a *App) renderSongList(songs []library.Song, cursor int, nowPlaying *libra
 		if i == cursor {
 			b.WriteString(selectedItemStyle.Width(dividerW).Render(line) + "\n")
 		} else if isPlaying {
-			b.WriteString(lipgloss.NewStyle().Foreground(accent).Bold(true).Render(line) + "\n")
+			b.WriteString(playingItemStyle.Render(line) + "\n")
 		} else {
 			b.WriteString(normalItemStyle.Render(line) + "\n")
 		}
@@ -537,8 +548,14 @@ func renderHints(hints []hint) string {
 }
 
 func truncate(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
 	if utf8.RuneCountInString(s) <= max {
 		return s
+	}
+	if max == 1 {
+		return "…"
 	}
 	r := []rune(s)
 	return string(r[:max-1]) + "…"
@@ -810,6 +827,253 @@ func (a *App) viewRecommended() string {
 	b.WriteString(renderHints([]hint{
 		{"↑/↓", "navigate"}, {"enter", "load picks"},
 		{"n", "now playing"}, {"h", "back"},
+	}))
+	return b.String()
+}
+
+// ── Import URL / Playlist / Liked Music ──────────────────────────────────────
+
+func (a *App) viewImport() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("📥  Import Playlist / Liked Music") + "\n")
+	b.WriteString(subtitleStyle.Render("  Add tracks & playlists from YouTube, YouTube Music, Spotify, or CSV/JSON exports") + "\n\n")
+
+	if a.importLoading {
+		spinner := lipgloss.NewStyle().Foreground(green).Bold(true).Render("⠋ ")
+		b.WriteString("  " + spinner + warningStyle.Render("Fetching tracks... please wait") + "\n")
+		b.WriteString(dimItemStyle.Render("  Reading playlist metadata without downloading audio yet") + "\n\n")
+		b.WriteString(renderHints([]hint{{"esc", "cancel"}}))
+		return b.String()
+	}
+
+	b.WriteString("  " + keyHintStyle.Render("URL or File Path:") + "\n")
+	b.WriteString("  " + inputStyle.Render(a.importInput.View()) + "\n\n")
+
+	cookieLabel := a.currentCookieLabel()
+	b.WriteString("  " + keyHintStyle.Render("YouTube Cookies: ") + normalItemStyle.Render(cookieLabel) +
+		"  " + dimItemStyle.Render("(needed only for private / Liked Music)") + "\n")
+
+	spotifyStatus := dimItemStyle.Render("Not connected (public Spotify URLs & CSV/JSON work without login)")
+	if online.HasSpotifyAuth() {
+		spotifyStatus = successStyle.Render("Connected ✓ (Liked Songs & private playlists enabled)")
+	}
+	b.WriteString("  " + keyHintStyle.Render("Spotify Account: ") + spotifyStatus + "\n\n")
+
+	if a.importErr != "" {
+		b.WriteString("  " + errorStyle.Render("✗ "+a.importErr) + "\n\n")
+	}
+
+	b.WriteString(dimItemStyle.Render("  Supported inputs:") + "\n")
+	b.WriteString(dimItemStyle.Render("    • YouTube / YT Music playlist or track URL (music.youtube.com/playlist?list=...)") + "\n")
+	b.WriteString(dimItemStyle.Render("    • YT Music Liked Music: press [ctrl+l] to fill list=LM (use [tab] to pick browser cookies)") + "\n")
+	b.WriteString(dimItemStyle.Render("    • Spotify playlist / album / track URL (open.spotify.com/playlist/... or spotify.link/...)") + "\n")
+	b.WriteString(dimItemStyle.Render("    • Spotify Liked Songs: paste Exportify .csv / YourLibrary.json path, or [ctrl+o] to connect") + "\n\n")
+
+	b.WriteString(renderHints([]hint{
+		{"enter", "fetch tracks"}, {"tab", "browser cookies"},
+		{"ctrl+l", "YT Liked Music"}, {"ctrl+o", "Spotify login"}, {"esc", "back"},
+	}))
+	return b.String()
+}
+
+func (a *App) viewImportPreview() string {
+	var b strings.Builder
+	if a.importResult == nil {
+		b.WriteString(dimItemStyle.Render("  No import data.") + "\n")
+		b.WriteString(renderHints([]hint{{"esc", "back"}}))
+		return b.String()
+	}
+
+	res := a.importResult
+	srcBadge := badgeStyle.Render(importSourceLabel(res.Source))
+	b.WriteString(titleStyle.Render("📥  Import Preview") + "  " + srcBadge + "\n")
+
+	// Destination playlist info
+	if a.importSaveToPlaylist {
+		if a.importEditingPLName {
+			b.WriteString("  " + keyHintStyle.Render("Playlist Name: ") + inputStyle.Render(a.importPLNameInput.View()) +
+				"  " + dimItemStyle.Render("(Enter to confirm)") + "\n")
+		} else {
+			plName := strings.TrimSpace(a.importPLNameInput.Value())
+			if plName == "" {
+				plName = res.PlaylistName
+			}
+			modeHint := "(new playlist)"
+			if _, exists := a.lib.FindPlaylistByName(plName); exists {
+				modeHint = "(will merge into existing)"
+			}
+			b.WriteString("  " + keyHintStyle.Render("Playlist: ") +
+				lipgloss.NewStyle().Foreground(white).Bold(true).Render(plName) +
+				"  " + dimItemStyle.Render(modeHint) + "\n")
+		}
+	} else {
+		b.WriteString("  " + keyHintStyle.Render("Destination: ") + dimItemStyle.Render("Library only (no playlist)") + "\n")
+	}
+
+	selectedCount := 0
+	alreadyCount := 0
+	for i := range res.Tracks {
+		if i < len(a.importSelected) && a.importSelected[i] {
+			selectedCount++
+		}
+		if i < len(a.importAlreadySaved) && a.importAlreadySaved[i] {
+			alreadyCount++
+		}
+	}
+
+	summary := fmt.Sprintf("  %d tracks found · %d selected", len(res.Tracks), selectedCount)
+	if alreadyCount > 0 {
+		summary += fmt.Sprintf(" · %d already in library", alreadyCount)
+	}
+	b.WriteString(subtitleStyle.Render(summary) + "\n")
+
+	if res.Warning != "" {
+		b.WriteString("  " + warningStyle.Render("⚠ "+res.Warning) + "\n")
+	}
+	b.WriteString("\n")
+
+	termWidth := a.width
+	if termWidth <= 0 {
+		termWidth = 80
+	}
+	remain := termWidth - 22
+	if remain < 24 {
+		remain = 24
+	}
+	titleW := int(float64(remain) * 0.56)
+	artistW := remain - titleW
+	if titleW < 16 {
+		titleW = 16
+	}
+	if artistW < 12 {
+		artistW = 12
+	}
+
+	header := fmt.Sprintf("  %-3s %-4s %-*s %-*s %6s", "", "#", titleW, "TITLE", artistW, "ARTIST", "TIME")
+	b.WriteString(lipgloss.NewStyle().Foreground(gray).Bold(true).Render(header) + "\n")
+	dividerW := termWidth
+	if dividerW > 120 {
+		dividerW = 120
+	}
+	b.WriteString(lipgloss.NewStyle().Foreground(darkGray).Render(strings.Repeat("─", dividerW)) + "\n")
+
+	reserved := 10
+	if res.Warning != "" {
+		reserved++
+	}
+	if a.statusMsg != "" {
+		reserved++
+	}
+	height := a.height
+	if height <= 0 {
+		height = 24
+	}
+	visibleRows := height - reserved
+	if visibleRows < 1 {
+		visibleRows = 1
+	}
+
+	start := a.importCursor - visibleRows/2
+	if start < 0 {
+		start = 0
+	}
+	end := start + visibleRows
+	if end > len(res.Tracks) {
+		end = len(res.Tracks)
+	}
+	if end-start < visibleRows && start > 0 {
+		start = end - visibleRows
+		if start < 0 {
+			start = 0
+		}
+	}
+
+	for i := start; i < end; i++ {
+		t := res.Tracks[i]
+		check := "[ ]"
+		if i < len(a.importSelected) && a.importSelected[i] {
+			check = "[✓]"
+		}
+		num := fmt.Sprintf("%3d.", i+1)
+		title := truncate(t.Title, titleW-1)
+		artist := truncate(t.Artist, artistW-1)
+		dur := library.FormatDuration(t.Duration)
+		savedTag := ""
+		if i < len(a.importAlreadySaved) && a.importAlreadySaved[i] {
+			savedTag = " •"
+		}
+
+		line := fmt.Sprintf("  %s %-4s %-*s %-*s %6s%s", check, num, titleW, title, artistW, artist, dur, savedTag)
+		if i == a.importCursor {
+			b.WriteString(selectedItemStyle.Width(dividerW).Render(line) + "\n")
+		} else if i < len(a.importSelected) && !a.importSelected[i] {
+			b.WriteString(dimItemStyle.Render(line) + "\n")
+		} else {
+			b.WriteString(normalItemStyle.Render(line) + "\n")
+		}
+	}
+
+	b.WriteString("\n")
+	b.WriteString(renderHints([]hint{
+		{"enter", "import selected"}, {"space", "toggle"}, {"a", "all/none"},
+		{"e", "edit PL name"}, {"t", "toggle PL/lib"}, {"esc", "back"},
+	}))
+	return b.String()
+}
+
+func importSourceLabel(src online.ImportSource) string {
+	switch src {
+	case online.SourceSpotify:
+		return "SPOTIFY"
+	case online.SourceYTMusic:
+		return "YT MUSIC"
+	case online.SourceYouTube:
+		return "YOUTUBE"
+	case online.SourceFile:
+		return "FILE IMPORT"
+	default:
+		return "ONLINE"
+	}
+}
+
+func (a *App) viewSpotifyAuth() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("🎧  Spotify Account Connection") + "\n")
+	b.WriteString(subtitleStyle.Render("  Optional — only needed for private playlists, >100-track playlists, or Spotify Liked Songs") + "\n\n")
+
+	if a.spotifyAuthLoading {
+		spinner := lipgloss.NewStyle().Foreground(green).Bold(true).Render("⠋ ")
+		b.WriteString("  " + spinner + warningStyle.Render("Waiting for Spotify login in browser (http://127.0.0.1:8888/callback)...") + "\n\n")
+		b.WriteString(renderHints([]hint{{"esc", "cancel"}}))
+		return b.String()
+	}
+
+	if online.HasSpotifyAuth() {
+		b.WriteString("  " + successStyle.Render("✓ Spotify account is connected!") + "\n\n")
+		b.WriteString(dimItemStyle.Render("  You can now import your Spotify Liked Songs or any private/large playlist.") + "\n\n")
+		b.WriteString(renderHints([]hint{
+			{"enter", "import Spotify Liked Songs"}, {"d", "disconnect"}, {"esc", "back"},
+		}))
+		return b.String()
+	}
+
+	b.WriteString(dimItemStyle.Render("  To connect via OAuth PKCE (no secret required):") + "\n")
+	b.WriteString(dimItemStyle.Render("    1. Create an app at developer.spotify.com/dashboard") + "\n")
+	b.WriteString(dimItemStyle.Render("    2. Add Redirect URI: http://127.0.0.1:8888/callback") + "\n")
+	b.WriteString(dimItemStyle.Render("    3. Paste your Client ID below and press Enter") + "\n\n")
+
+	b.WriteString("  " + keyHintStyle.Render("Spotify Client ID:") + "\n")
+	b.WriteString("  " + inputStyle.Render(a.spotifyClientIDInput.View()) + "\n\n")
+
+	if a.spotifyAuthErr != "" {
+		b.WriteString("  " + errorStyle.Render("✗ "+a.spotifyAuthErr) + "\n\n")
+	}
+
+	b.WriteString(dimItemStyle.Render("  Tip: Don't have a Client ID? Press Esc and paste any public Spotify playlist URL,") + "\n")
+	b.WriteString(dimItemStyle.Render("       or export your Liked Songs via Exportify (.csv) / Spotify Data (YourLibrary.json).") + "\n\n")
+
+	b.WriteString(renderHints([]hint{
+		{"enter", "login in browser"}, {"esc", "back"},
 	}))
 	return b.String()
 }

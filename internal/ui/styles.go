@@ -93,6 +93,17 @@ var (
 			Background(yellow).
 			Padding(0, 1).
 			Bold(true)
+
+	playingItemStyle = lipgloss.NewStyle().
+				Foreground(accent).
+				Bold(true)
+
+	tableHeaderStyle = lipgloss.NewStyle().
+				Foreground(gray).
+				Bold(true)
+
+	dividerStyle = lipgloss.NewStyle().
+			Foreground(darkGray)
 )
 
 // Logo returns the ASCII art logo

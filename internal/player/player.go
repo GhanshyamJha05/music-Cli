@@ -84,6 +84,7 @@ var globalPlayer *Player
 var once sync.Once
 var speakerOnce sync.Once
 var speakerRate beep.SampleRate
+var speakerInitErr error
 
 // Get returns the singleton player
 func Get() *Player {
@@ -134,23 +135,22 @@ func (p *Player) playLocked(filePath string) error {
 
 	// speaker.Init must be called exactly once. Initialize with the first
 	// track's sample rate; do not re-initialize when switching tracks.
-	var initErr error
 	speakerOnce.Do(func() {
 		defer func() {
 			if r := recover(); r != nil {
-				initErr = fmt.Errorf("audio device initialization error: %v", r)
+				speakerInitErr = fmt.Errorf("audio device initialization error: %v", r)
 			}
 		}()
 		err := speaker.Init(format.SampleRate, format.SampleRate.N(time.Second/10))
 		if err != nil {
-			initErr = fmt.Errorf("failed to initialize audio output: %w", err)
+			speakerInitErr = fmt.Errorf("failed to initialize audio output: %w", err)
 			return
 		}
 		speakerRate = format.SampleRate
 	})
-	if initErr != nil {
-		f.Close()
-		return initErr
+	if speakerInitErr != nil {
+		streamer.Close()
+		return speakerInitErr
 	}
 	p.currentRate = format.SampleRate
 
@@ -222,10 +222,12 @@ func (p *Player) stopLocked() {
 		p.session.close()
 		p.session = nil
 	}
+	if speakerRate > 0 {
+		// Remove all active/paused streamers from the speaker mixer so paused
+		// tracks do not accumulate and stale OnFinish callbacks cannot fire.
+		speaker.Clear()
+	}
 	if p.ctrl != nil {
-		speaker.Lock()
-		p.ctrl.Paused = true
-		speaker.Unlock()
 		p.ctrl = nil
 	}
 	if p.streamer != nil {
@@ -422,4 +424,10 @@ func (p *Player) PlayTempFile(path string) error {
 		p.mu.Unlock()
 	}()
 	return nil
+}
+
+// PlayCachedFile plays a locally cached audio file without deleting it after playback;
+// eviction is managed by the cache cleaner (age and max cache size).
+func (p *Player) PlayCachedFile(path string) error {
+	return p.Play(path)
 }

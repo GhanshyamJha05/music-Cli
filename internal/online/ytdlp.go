@@ -2,6 +2,7 @@
 package online
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GhanshyamJha05/music-Cli/internal/library"
@@ -39,8 +42,22 @@ func TrackToSong(t OnlineTrack) library.Song {
 		Album:    t.Album,
 		FilePath: t.StreamURL,
 		Duration: t.Duration,
-		Genre:    "Online / YouTube",
+		Genre:    TrackGenre(t),
 		AddedAt:  "-",
+	}
+}
+
+// TrackGenre returns a display genre label for an OnlineTrack based on its source.
+func TrackGenre(t OnlineTrack) string {
+	switch t.Source {
+	case "spotify":
+		return "Online / Spotify"
+	case "ytmusic":
+		return "Online / YouTube Music"
+	case "file":
+		return "Imported"
+	default:
+		return "Online / YouTube"
 	}
 }
 
@@ -124,14 +141,20 @@ func YtdlpSearch(query string, maxResults int) ([]OnlineTrack, error) {
 			"--quiet",
 			"--no-warnings",
 			"--flat-playlist",
+			"--",
 			searchArg,
 		)
-		out, err := cmd.Output()
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
 		cancel()
 
 		if err != nil {
 			if ctx.Err() != nil {
 				lastErr = fmt.Errorf("yt-dlp search timed out after 60s")
+			} else if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				lastErr = fmt.Errorf("yt-dlp search error: %s", msg)
 			} else {
 				lastErr = fmt.Errorf("yt-dlp search error: %w", err)
 			}
@@ -148,7 +171,7 @@ func YtdlpSearch(query string, maxResults int) ([]OnlineTrack, error) {
 			} `json:"entries"`
 		}
 
-		if err := json.Unmarshal(out, &playlist); err != nil {
+		if err := json.Unmarshal(stdout.Bytes(), &playlist); err != nil {
 			return nil, fmt.Errorf("yt-dlp parse error: %w", err)
 		}
 
@@ -172,17 +195,101 @@ func YtdlpSearch(query string, maxResults int) ([]OnlineTrack, error) {
 	return nil, fmt.Errorf("yt-dlp search failed after %d retries: %w", maxRetries, lastErr)
 }
 
-// YtdlpDownloadTemp downloads a YouTube URL to a temp MP3 file and returns
-// the temp file path. The caller is responsible for deleting it after playback.
-// Retries up to maxRetries times with exponential backoff on transient errors.
+// CacheDir returns the directory used for cached online audio downloads.
+func CacheDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(".music-Cli", "cache")
+	}
+	return filepath.Join(home, ".music-Cli", "cache")
+}
+
+type downloadFlight struct {
+	done chan struct{}
+	path string
+	err  error
+}
+
+var (
+	downloadMu sync.Mutex
+	inFlight   = make(map[string]*downloadFlight)
+)
+
+func cachedAudioPath(cacheDir, key string) string {
+	return filepath.Join(cacheDir, "ytdlp_"+slugID(key)+".mp3")
+}
+
+func isPermanentYtdlpError(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	permanent := []string{
+		"video unavailable",
+		"private video",
+		"this video has been removed",
+		"unsupported url",
+		"sign in to confirm",
+		"members-only",
+		"copyright",
+	}
+	for _, p := range permanent {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// PrefetchTrack warms the local audio cache in the background for upcoming queue items.
+func PrefetchTrack(webpageURL string) {
+	if strings.TrimSpace(webpageURL) == "" || CheckDeps() != nil {
+		return
+	}
+	_, _ = YtdlpDownloadTemp(webpageURL)
+}
+
+// YtdlpDownloadTemp resolves a YouTube URL or ytsearch1 query to a cached MP3 file path.
+// Reuses existing cached files, deduplicates concurrent downloads via singleflight,
+// and retries transient errors with exponential backoff.
 func YtdlpDownloadTemp(webpageURL string) (string, error) {
 	if err := CheckDeps(); err != nil {
 		return "", err
 	}
 
-	home, _ := os.UserHomeDir()
-	cacheDir := filepath.Join(home, ".music-Cli", "cache")
+	cacheDir := CacheDir()
 	_ = os.MkdirAll(cacheDir, 0755)
+	targetPath := cachedAudioPath(cacheDir, webpageURL)
+
+	// Fast path: cache hit
+	if info, err := os.Stat(targetPath); err == nil && !info.IsDir() && info.Size() > 0 {
+		now := time.Now()
+		_ = os.Chtimes(targetPath, now, now)
+		return targetPath, nil
+	}
+
+	// Singleflight deduplication (shares in-progress prefetch or concurrent request)
+	downloadMu.Lock()
+	if flight, ok := inFlight[webpageURL]; ok {
+		downloadMu.Unlock()
+		<-flight.done
+		return flight.path, flight.err
+	}
+	flight := &downloadFlight{done: make(chan struct{})}
+	inFlight[webpageURL] = flight
+	downloadMu.Unlock()
+
+	defer func() {
+		downloadMu.Lock()
+		delete(inFlight, webpageURL)
+		downloadMu.Unlock()
+		close(flight.done)
+	}()
+
+	// Re-check cache after acquiring flight slot
+	if info, err := os.Stat(targetPath); err == nil && !info.IsDir() && info.Size() > 0 {
+		now := time.Now()
+		_ = os.Chtimes(targetPath, now, now)
+		flight.path = targetPath
+		return targetPath, nil
+	}
 
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -190,10 +297,10 @@ func YtdlpDownloadTemp(webpageURL string) (string, error) {
 			time.Sleep(retryDelay(attempt - 1))
 		}
 
-		// Use a random name to prevent symlink attacks and parallel download collisions
+		// Use a random temp name to prevent symlink attacks and parallel download collisions
 		randBytes := make([]byte, 8)
-		rand.Read(randBytes)
-		outTemplate := filepath.Join(cacheDir, fmt.Sprintf("ytdlp_%s.%%(ext)s", hex.EncodeToString(randBytes)))
+		_, _ = rand.Read(randBytes)
+		outTemplate := filepath.Join(cacheDir, fmt.Sprintf("ytdlp_tmp_%s.%%(ext)s", hex.EncodeToString(randBytes)))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		cmd := exec.CommandContext(ctx, "yt-dlp",
@@ -204,41 +311,75 @@ func YtdlpDownloadTemp(webpageURL string) (string, error) {
 			"--quiet",
 			"--no-warnings",
 			"-o", outTemplate,
+			"--",
 			webpageURL,
 		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		err := cmd.Run()
 		cancel()
 
+		errText := strings.TrimSpace(stderr.String())
 		if err != nil {
+			// Clean up any partial temp files from failed attempt
+			if partials, gErr := filepath.Glob(strings.Replace(outTemplate, "%(ext)s", "*", 1)); gErr == nil {
+				for _, p := range partials {
+					_ = os.Remove(p)
+				}
+			}
 			if ctx.Err() != nil {
 				lastErr = fmt.Errorf("yt-dlp download timed out after 3 minutes")
+			} else if errText != "" {
+				lastErr = fmt.Errorf("yt-dlp download error: %s", errText)
+				if isPermanentYtdlpError(errText) {
+					flight.err = lastErr
+					return "", lastErr
+				}
 			} else {
 				lastErr = fmt.Errorf("yt-dlp download error: %w", err)
 			}
 			continue
 		}
 
-		// Find the file that was actually written
-		matches, err := filepath.Glob(strings.Replace(outTemplate, "%(ext)s", "*", 1))
-		if err != nil || len(matches) == 0 {
+		// Find the file that was actually written and atomically promote to cache key
+		downloaded := ""
+		if matches, gErr := filepath.Glob(strings.Replace(outTemplate, "%(ext)s", "*", 1)); gErr == nil && len(matches) > 0 {
+			downloaded = matches[0]
+		} else {
 			mp3Path := strings.Replace(outTemplate, "%(ext)s", "mp3", 1)
-			if _, err2 := os.Stat(mp3Path); err2 == nil {
-				return mp3Path, nil
+			if _, statErr := os.Stat(mp3Path); statErr == nil {
+				downloaded = mp3Path
 			}
+		}
+		if downloaded == "" {
 			lastErr = fmt.Errorf("downloaded file not found")
 			continue
 		}
-		return matches[0], nil
+
+		if strings.EqualFold(filepath.Ext(downloaded), ".mp3") {
+			if renErr := os.Rename(downloaded, targetPath); renErr == nil {
+				flight.path = targetPath
+				return targetPath, nil
+			}
+			// If rename failed (e.g. target appeared concurrently), verify target
+			if info, statErr := os.Stat(targetPath); statErr == nil && info.Size() > 0 {
+				_ = os.Remove(downloaded)
+				flight.path = targetPath
+				return targetPath, nil
+			}
+		}
+		flight.path = downloaded
+		return downloaded, nil
 	}
-	return "", fmt.Errorf("yt-dlp download failed after %d retries: %w", maxRetries, lastErr)
+	flight.err = fmt.Errorf("yt-dlp download failed after %d retries: %w", maxRetries, lastErr)
+	return "", flight.err
 }
 
 // CleanCache removes cached files older than 7 days, or trims total cache size if it exceeds 500 MB.
 // It respects the provided context for cancellation/timeout.
 // Skips files that are locked or permission-denied (common on Windows).
 func CleanCache(ctx context.Context) {
-	home, _ := os.UserHomeDir()
-	cacheDir := filepath.Join(home, ".music-Cli", "cache")
+	cacheDir := CacheDir()
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
 		return // dir doesn't exist or can't be read — nothing to do
@@ -270,10 +411,7 @@ func CleanCache(ctx context.Context) {
 		path := filepath.Join(cacheDir, e.Name())
 		if info.ModTime().Before(cutoff) {
 			// Older than 7 days, remove immediately
-			if err := os.Remove(path); err != nil {
-				time.Sleep(100 * time.Millisecond)
-				_ = os.Remove(path)
-			}
+			_ = os.Remove(path)
 		} else {
 			files = append(files, fileEntry{
 				path:    path,
@@ -287,14 +425,9 @@ func CleanCache(ctx context.Context) {
 	// Limit total cache size to 500 MB max. Evict oldest files first if exceeded.
 	const maxCacheBytes int64 = 500 * 1024 * 1024
 	if totalSize > maxCacheBytes {
-		// Sort oldest first
-		for i := 0; i < len(files)-1; i++ {
-			for j := i + 1; j < len(files); j++ {
-				if files[j].modTime.Before(files[i].modTime) {
-					files[i], files[j] = files[j], files[i]
-				}
-			}
-		}
+		sort.Slice(files, func(i, j int) bool {
+			return files[i].modTime.Before(files[j].modTime)
+		})
 		for _, f := range files {
 			if totalSize <= maxCacheBytes {
 				break

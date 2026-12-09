@@ -30,6 +30,9 @@ const (
 	ScreenOnlineSearch  // online browse entry
 	ScreenOnlineResults // online results list
 	ScreenRecommended   // genre picker
+	ScreenImport        // import playlist / liked music by URL or file
+	ScreenImportPreview // preview & confirm imported tracks
+	ScreenSpotifyAuth   // optional Spotify OAuth PKCE setup
 )
 
 // LoopMode represents queue repeat behavior
@@ -60,14 +63,21 @@ type App struct {
 	recCursor         int // genre picker cursor
 	addToPLCursor     int
 
-	// currently viewed playlist
-	activePlaylist *library.Playlist
+	// currently viewed playlist (stored by ID to avoid stale slice pointers)
+	activePlaylistID string
 
 	// currently playing
 	nowPlayingSong *library.Song
 	queueSongs     []library.Song
 	queueIndex     int
 	loopMode       LoopMode
+
+	// async generation counters to discard superseded background results
+	playGen   uint64
+	onlineGen uint64
+	recGen    uint64
+	importGen uint64
+	tickActive bool
 
 	// local search
 	searchInput   textinput.Model
@@ -106,6 +116,26 @@ type App struct {
 	recErr         string
 	recResCursor   int // cursor inside rec results list
 
+	// ── Import URL / Playlist / Liked Music ────────────────────────────────
+	importInput          textinput.Model
+	importReturnScreen   Screen
+	importCookieIdx      int
+	importLoading        bool
+	importErr            string
+	importResult         *online.ImportPlaylistResult
+	importSelected       []bool
+	importAlreadySaved   []bool
+	importCursor         int
+	importPLNameInput    textinput.Model
+	importEditingPLName  bool
+	importSaveToPlaylist bool
+
+	// ── Spotify OAuth ──────────────────────────────────────────────────────
+	spotifyClientIDInput textinput.Model
+	spotifyAuthLoading   bool
+	spotifyAuthErr       string
+	spotifyAuthCancel    context.CancelFunc
+
 	// ── Program reference for event-driven messages ────────────────────────
 	program atomic.Pointer[tea.Program]
 }
@@ -143,6 +173,24 @@ func NewApp() *App {
 	oi.Placeholder = "Search YouTube..."
 	oi.CharLimit = 120
 
+	// Import URL / file input
+	ii := textinput.New()
+	ii.Placeholder = "https://music.youtube.com/playlist?list=... or https://open.spotify.com/playlist/..."
+	ii.CharLimit = 500
+
+	// Import playlist name input
+	ipl := textinput.New()
+	ipl.Placeholder = "Playlist name..."
+	ipl.CharLimit = 80
+
+	// Spotify Client ID input
+	sci := textinput.New()
+	sci.Placeholder = "Spotify Client ID (from developer.spotify.com)"
+	sci.CharLimit = 100
+	if auth, err := online.LoadSpotifyAuth(); err == nil && auth != nil && auth.ClientID != "" {
+		sci.SetValue(auth.ClientID)
+	}
+
 	// Clean old cache files on startup (10s timeout, non-blocking)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -151,14 +199,19 @@ func NewApp() *App {
 	}()
 
 	app := &App{
-		screen:        ScreenHome,
-		prevScreen:    ScreenNone,
-		lib:           lib,
-		pl:            pl,
-		searchInput:   si,
-		addSongFields: fields,
-		createPLInput: pli,
-		onlineInput:   oi,
+		screen:               ScreenHome,
+		prevScreen:           ScreenNone,
+		lib:                  lib,
+		pl:                   pl,
+		searchInput:          si,
+		addSongFields:        fields,
+		createPLInput:        pli,
+		onlineInput:          oi,
+		importInput:          ii,
+		importReturnScreen:   ScreenHome,
+		importPLNameInput:    ipl,
+		importSaveToPlaylist: true,
+		spotifyClientIDInput: sci,
 	}
 
 	// When current track finishes, auto-advance queue via event-driven message
@@ -182,10 +235,7 @@ func (a *App) SetProgram(p *tea.Program) {
 
 // Init starts the tick loop only if something needs periodic updates
 func (a *App) Init() tea.Cmd {
-	if a.needsTick() {
-		return tickCmd()
-	}
-	return nil
+	return a.ensureTick()
 }
 
 func tickCmd() tea.Cmd {
@@ -194,12 +244,21 @@ func tickCmd() tea.Cmd {
 	})
 }
 
-// setStatus sets a temporary status message and returns a tick cmd to count it down
+// ensureTick starts a single periodic tick loop if needed and not already running.
+func (a *App) ensureTick() tea.Cmd {
+	if !a.tickActive && a.needsTick() {
+		a.tickActive = true
+		return tickCmd()
+	}
+	return nil
+}
+
+// setStatus sets a temporary status message and ensures the tick countdown is active.
 func (a *App) setStatus(msg string, isError bool) tea.Cmd {
 	a.statusMsg = msg
 	a.statusIsError = isError
 	a.statusTimer = 4
-	return tickCmd()
+	return a.ensureTick()
 }
 
 // needsTick returns true if the app needs periodic tick updates

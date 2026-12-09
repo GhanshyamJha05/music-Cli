@@ -264,6 +264,85 @@ func TestSongExistsAndMove(t *testing.T) {
 	}
 }
 
+func TestImportBatchAndMerge(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataFile = filepath.Join(tmpDir, "library.json")
+
+	lib := &Library{}
+	existing, err := lib.AddSong("Blinding Lights", "The Weeknd", "After Hours", "Online / Spotify", "ytsearch1:The Weeknd - Blinding Lights", 200)
+	if err != nil {
+		t.Fatalf("AddSong failed: %v", err)
+	}
+
+	res, err := lib.ImportBatch("Roadtrip", true, []SongInput{
+		{Title: "Blinding Lights", Artist: "The Weeknd", Album: "After Hours", Genre: "Online / Spotify", FilePath: "ytsearch1:The Weeknd - Blinding Lights", Duration: 200},
+		{Title: "Starboy", Artist: "The Weeknd", Album: "Starboy", Genre: "Online / Spotify", FilePath: "ytsearch1:The Weeknd - Starboy", Duration: 230},
+		{Title: "Starboy", Artist: "The Weeknd", Album: "Starboy", Genre: "Online / Spotify", FilePath: "ytsearch1:The Weeknd - Starboy", Duration: 230},
+	})
+	if err != nil {
+		t.Fatalf("ImportBatch failed: %v", err)
+	}
+	if res.AddedCount != 1 {
+		t.Fatalf("expected 1 added song, got %d", res.AddedCount)
+	}
+	if res.SkippedCount != 2 {
+		t.Fatalf("expected 2 skipped duplicates, got %d", res.SkippedCount)
+	}
+	if res.Playlist == nil || res.Playlist.Name != "Roadtrip" {
+		t.Fatalf("expected playlist 'Roadtrip', got %+v", res.Playlist)
+	}
+	plSongs := lib.GetPlaylistSongs(res.Playlist.ID)
+	if len(plSongs) != 2 || plSongs[0].ID != existing.ID {
+		t.Fatalf("expected 2 unique songs in Roadtrip playlist with existing song reused, got %+v", plSongs)
+	}
+
+	// Merging into same playlist (case-insensitive) should reuse playlist and avoid duplicates
+	res2, err := lib.ImportBatch("roadtrip", true, []SongInput{
+		{Title: "Starboy", Artist: "The Weeknd", FilePath: "ytsearch1:The Weeknd - Starboy", Duration: 230},
+		{Title: "Save Your Tears", Artist: "The Weeknd", FilePath: "ytsearch1:The Weeknd - Save Your Tears", Duration: 215},
+	})
+	if err != nil {
+		t.Fatalf("second ImportBatch failed: %v", err)
+	}
+	if len(lib.Playlists) != 1 {
+		t.Fatalf("expected merge into 1 playlist, got %d playlists", len(lib.Playlists))
+	}
+	if res2.AddedCount != 1 || res2.SkippedCount != 1 {
+		t.Fatalf("expected 1 added and 1 skipped on merge, got added=%d skipped=%d", res2.AddedCount, res2.SkippedCount)
+	}
+	if got := len(lib.GetPlaylistSongs(res2.Playlist.ID)); got != 3 {
+		t.Fatalf("expected 3 songs after merge, got %d", got)
+	}
+}
+
+func TestSongByIDIndexAfterRemoveAndMove(t *testing.T) {
+	tmpDir := t.TempDir()
+	dataFile = filepath.Join(tmpDir, "library.json")
+
+	lib := &Library{}
+	s1, _ := lib.AddSong("First", "A", "", "", "/1.mp3", 10)
+	s2, _ := lib.AddSong("Second", "B", "", "", "/2.mp3", 20)
+	s3, _ := lib.AddSong("Third", "C", "", "", "/3.mp3", 30)
+
+	pl, _ := lib.CreatePlaylist("IndexTest")
+	lib.AddToPlaylist(pl.ID, s1.ID)
+	lib.AddToPlaylist(pl.ID, s2.ID)
+	lib.AddToPlaylist(pl.ID, s3.ID)
+
+	// Move s3 to index 0, then remove s1
+	if !lib.MoveSong(2, 0) {
+		t.Fatal("MoveSong failed")
+	}
+	if ok, err := lib.RemoveSong(s1.ID); err != nil || !ok {
+		t.Fatalf("RemoveSong failed: ok=%v err=%v", ok, err)
+	}
+
+	got := lib.GetPlaylistSongs(pl.ID)
+	if len(got) != 2 || got[0].ID != s2.ID || got[1].ID != s3.ID {
+		t.Fatalf("expected [s2, s3] after move+remove, got %+v", got)
+	}
+}
+
 func TestMain(m *testing.M) {
 	// Point dataFile at a temp location so tests don't touch the real library
 	tmpDir, err := os.MkdirTemp("", "music-cli-test-*")

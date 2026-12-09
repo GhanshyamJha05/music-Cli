@@ -12,6 +12,7 @@ A terminal-based music player with a clean, modern interface. Manage your local 
 - **Local Playback** — Play MP3, WAV, and FLAC files with full controls
 - **Library Management** — Add, remove, and search your music collection
 - **Playlists** — Create and manage custom playlists
+- **URL & Liked Music Import** — Import YouTube, YouTube Music, and Spotify playlists/albums/tracks or Liked Music by URL (plus Exportify CSV / Spotify JSON)
 - **YouTube Streaming** — Search and stream from YouTube via yt-dlp
 - **Genre Recommendations** — Browse curated picks across 12+ genres
 - **Volume Control** — Adjustable volume with visual indicator
@@ -140,6 +141,7 @@ go run .
 | `4` | Add Song |
 | `5` | Online Browse |
 | `6` | Recommended |
+| `7` | Import URL / Liked |
 | `n` | Now Playing |
 | `q` | Quit |
 
@@ -191,6 +193,7 @@ go run .
 | `↑`/`↓` | Navigate |
 | `Enter` | Open playlist |
 | `c` | Create playlist |
+| `i` | Import playlist / liked music from URL |
 | `d` | Delete playlist |
 | `h` | Back |
 
@@ -246,9 +249,19 @@ Duration: (leave blank — auto-detected)
 ### Method 2: From YouTube
 
 1. Press `5` for Online Browse
-2. Search for a song
+2. Search for a song (or paste a YouTube / Spotify URL directly)
 3. Select a result
 4. Press `s` to save to library
+
+### Method 3: Import Playlists & Liked Music by URL
+
+1. Press `7` on the home screen (or `i` inside Playlists)
+2. Paste any of the following and press `Enter`:
+   - **YouTube / YouTube Music playlist or track**: `https://music.youtube.com/playlist?list=...` or `https://www.youtube.com/playlist?list=...`
+   - **YouTube Music Liked Music**: press `Ctrl+L` to fill `https://music.youtube.com/playlist?list=LM`, then press `Tab` to select browser cookies (`chrome`, `edge`, `firefox`, `brave`, or `~/.music-Cli/cookies.txt`)
+   - **Spotify playlist / album / track**: `https://open.spotify.com/playlist/...` or `https://spotify.link/...` (public links work with no login!)
+   - **Spotify Liked Songs**: paste the path to an Exportify `.csv` or Spotify account export `YourLibrary.json`, or press `Ctrl+O` to connect Spotify via OAuth PKCE
+3. Review/toggle tracks in the preview screen (press `e` to rename the destination playlist) and press `Enter` to import!
 
 ---
 
