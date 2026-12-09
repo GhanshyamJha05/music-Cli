@@ -50,11 +50,7 @@ type ImportPlaylistResult struct {
 
 // DefaultCookiesFile returns the default cookies.txt path inside ~/.music-Cli if it exists.
 func DefaultCookiesFile() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	p := filepath.Join(home, ".music-Cli", "cookies.txt")
+	p := CookiesFilePath()
 	if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
 		return p
 	}
@@ -252,7 +248,7 @@ func FetchYtdlpPlaylist(rawURL string, opts ImportOptions) (*ImportPlaylistResul
 
 	if len(res.Tracks) == 0 {
 		if isLikedPlaylistURL(rawURL) && opts.CookieBrowser == "" && opts.CookiesFile == "" {
-			return nil, errors.New("YouTube Liked Music is private — press [Tab] to select browser cookies (Chrome, Firefox, Edge, etc.) and try again")
+			return nil, errors.New("YouTube Liked Music is private — press [Ctrl+K] to paste cookies from Chrome/Edge, or [Tab] for browser cookies")
 		}
 		if errText != "" {
 			return nil, formatYtdlpPlaylistErr(rawURL, opts, errors.New("no tracks found"), errText)
@@ -275,16 +271,16 @@ func isLikedPlaylistURL(rawURL string) bool {
 func formatYtdlpPlaylistErr(rawURL string, opts ImportOptions, err error, stderr string) error {
 	lowerErr := strings.ToLower(stderr)
 	if isLikedPlaylistURL(rawURL) && opts.CookieBrowser == "" && opts.CookiesFile == "" {
-		return errors.New("YouTube Liked Music requires login — press [Tab] to select browser cookies (Chrome, Firefox, Edge, etc.)")
+		return errors.New("YouTube Liked Music requires login — press [Ctrl+K] to set up cookies, or [Tab] to pick a browser")
 	}
 	if strings.Contains(lowerErr, "could not copy") && strings.Contains(lowerErr, "cookie") {
-		return errors.New("could not read browser cookies (close the browser first, try Firefox/Edge, or export cookies.txt to ~/.music-Cli/cookies.txt)")
+		return fmt.Errorf("browser locked its cookie file (%s is open). Press [Ctrl+K] to paste 'Copy as cURL' from DevTools (works without closing your browser!), or try Firefox", opts.CookieBrowser)
 	}
 	if strings.Contains(lowerErr, "dpapi") || strings.Contains(lowerErr, "app-bound") || strings.Contains(lowerErr, "decrypt") {
-		return errors.New("browser encrypted cookies blocked — try Firefox or place exported cookies.txt in ~/.music-Cli/cookies.txt")
+		return fmt.Errorf("browser encrypted cookies blocked (%s). Press [Ctrl+K] to paste 'Copy as cURL' from DevTools, or place cookies.txt at %s", opts.CookieBrowser, CookiesFilePath())
 	}
 	if strings.Contains(lowerErr, "private") || strings.Contains(lowerErr, "sign in") || strings.Contains(lowerErr, "login") {
-		return errors.New("playlist is private or requires sign-in — press [Tab] to select browser cookies or use cookies.txt")
+		return errors.New("playlist is private or requires sign-in — press [Ctrl+K] to add cookies or [Tab] to select a browser")
 	}
 	if stderr != "" {
 		// Trim to first meaningful line

@@ -33,6 +33,7 @@ const (
 	ScreenImport        // import playlist / liked music by URL or file
 	ScreenImportPreview // preview & confirm imported tracks
 	ScreenSpotifyAuth   // optional Spotify OAuth PKCE setup
+	ScreenYTCookies     // YouTube cookies.txt / Copy-as-cURL setup
 )
 
 // LoopMode represents queue repeat behavior
@@ -136,6 +137,10 @@ type App struct {
 	spotifyAuthErr       string
 	spotifyAuthCancel    context.CancelFunc
 
+	// ── YouTube Cookies Setup ──────────────────────────────────────────────
+	ytCookiesInput textinput.Model
+	ytCookiesErr   string
+
 	// ── Program reference for event-driven messages ────────────────────────
 	program atomic.Pointer[tea.Program]
 }
@@ -191,6 +196,11 @@ func NewApp() *App {
 		sci.SetValue(auth.ClientID)
 	}
 
+	// YouTube cookies / Copy-as-cURL input
+	yci := textinput.New()
+	yci.Placeholder = "Paste 'Copy as cURL' from Chrome/Edge DevTools, Cookie header, or cookies.txt path"
+	yci.CharLimit = 16384
+
 	// Clean old cache files on startup (10s timeout, non-blocking)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -212,6 +222,7 @@ func NewApp() *App {
 		importPLNameInput:    ipl,
 		importSaveToPlaylist: true,
 		spotifyClientIDInput: sci,
+		ytCookiesInput:       yci,
 	}
 
 	// When current track finishes, auto-advance queue via event-driven message

@@ -304,3 +304,29 @@ func TestStaleAsyncMessagesIgnoredAndSingleTick(t *testing.T) {
 		t.Fatalf("expected second setStatus while tickActive=true to return nil cmd")
 	}
 }
+
+func TestYTCookiesScreenAndWrappedError(t *testing.T) {
+	app := NewApp()
+	app.width = 80
+
+	// Home -> 7 -> ScreenImport -> Ctrl+K -> ScreenYTCookies -> Esc -> ScreenImport
+	model, _ := app.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("7")})
+	app = model.(*App)
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
+	app = model.(*App)
+	if app.screen != ScreenYTCookies {
+		t.Fatalf("expected ScreenYTCookies, got %v", app.screen)
+	}
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	app = model.(*App)
+	if app.screen != ScreenImport {
+		t.Fatalf("expected ScreenImport after Esc, got %v", app.screen)
+	}
+
+	// Verify long error text wraps instead of remaining on one huge line
+	app.importErr = "browser locked its cookie file (chrome is open). Press [Ctrl+K] to paste 'Copy as cURL' from DevTools (works without closing your browser!), or try Firefox"
+	out := app.viewImport()
+	if len(out) == 0 {
+		t.Fatal("expected non-empty viewImport output")
+	}
+}

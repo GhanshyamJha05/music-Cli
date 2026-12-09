@@ -125,6 +125,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.createPLInput.Width = inputW
 		a.importPLNameInput.Width = inputW
 		a.spotifyClientIDInput.Width = inputW
+		a.ytCookiesInput.Width = inputW
 		return a, nil
 
 	case onlineResultsMsg:
@@ -246,6 +247,8 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.updateImportPreview(msg)
 	case ScreenSpotifyAuth:
 		return a.updateSpotifyAuth(msg)
+	case ScreenYTCookies:
+		return a.updateYTCookies(msg)
 	}
 	return a, nil
 }
@@ -1195,6 +1198,9 @@ func (a *App) openImportScreen(returnTo Screen) {
 	a.importEditingPLName = false
 	a.importInput.SetValue("")
 	a.importInput.Focus()
+	if online.DefaultCookiesFile() != "" && a.importCookieIdx == 0 {
+		a.importCookieIdx = len(cookieBrowserOptions) - 1 // cookies.txt
+	}
 	a.screen = ScreenImport
 }
 
@@ -1205,9 +1211,9 @@ func (a *App) currentCookieLabel() string {
 		return "None (public URLs)"
 	case "cookies.txt":
 		if online.DefaultCookiesFile() != "" {
-			return "cookies.txt (found)"
+			return "cookies.txt (saved ✓)"
 		}
-		return "cookies.txt (place at ~/.music-Cli/cookies.txt)"
+		return "cookies.txt (not set — press Ctrl+K)"
 	default:
 		return opt + " (browser cookies)"
 	}
@@ -1218,7 +1224,7 @@ func (a *App) currentImportOptions() (online.ImportOptions, error) {
 	if opt == "cookies.txt" {
 		p := online.DefaultCookiesFile()
 		if p == "" {
-			return online.ImportOptions{}, fmt.Errorf("cookies.txt not found — export it to ~/.music-Cli/cookies.txt or press Tab for a browser")
+			return online.ImportOptions{}, fmt.Errorf("cookies.txt not configured yet — press [Ctrl+K] to paste 'Copy as cURL' from Chrome/Edge DevTools, or save cookies.txt to %s", online.CookiesFilePath())
 		}
 		return online.ImportOptions{CookiesFile: p}, nil
 	}
@@ -1288,11 +1294,22 @@ func (a *App) updateImport(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.importInput.SetValue("https://music.youtube.com/playlist?list=LM")
 		a.importInput.CursorEnd()
 		a.importInput.Focus()
+		if online.DefaultCookiesFile() != "" {
+			a.importCookieIdx = len(cookieBrowserOptions) - 1 // cookies.txt
+			a.importErr = ""
+			return a, a.setStatus("Filled YT Music Liked Music (using saved cookies.txt) — press Enter to fetch", false)
+		}
 		if a.importCookieIdx == 0 {
-			a.importCookieIdx = 1 // default to chrome
+			a.importCookieIdx = 1 // chrome
 		}
 		a.importErr = ""
-		return a, a.setStatus("Filled YT Music Liked Music — press Tab to change browser, Enter to fetch", false)
+		return a, a.setStatus("Filled YT Music Liked Music — press Ctrl+K to paste DevTools cookies or Tab to pick browser", false)
+	case "ctrl+k":
+		a.ytCookiesErr = ""
+		a.ytCookiesInput.SetValue("")
+		a.ytCookiesInput.Focus()
+		a.screen = ScreenYTCookies
+		return a, nil
 	case "ctrl+o":
 		a.spotifyAuthErr = ""
 		a.spotifyAuthLoading = false
@@ -1478,5 +1495,47 @@ func (a *App) updateSpotifyAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	var cmd tea.Cmd
 	a.spotifyClientIDInput, cmd = a.spotifyClientIDInput.Update(msg)
+	return a, cmd
+}
+
+// ── YouTube Cookies Setup Screen ──────────────────────────────────────────────
+
+func (a *App) updateYTCookies(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	switch key {
+	case "esc":
+		a.screen = ScreenImport
+		a.importInput.Focus()
+		return a, nil
+	case "ctrl+d":
+		_ = online.ClearCookiesFile()
+		if a.importCookieIdx == len(cookieBrowserOptions)-1 {
+			a.importCookieIdx = 0
+		}
+		a.ytCookiesErr = ""
+		return a, a.setStatus("Cleared saved YouTube cookies.txt", false)
+	case "enter":
+		count, _, err := online.ParseAndSaveYouTubeCookies(a.ytCookiesInput.Value())
+		if err != nil {
+			a.ytCookiesErr = err.Error()
+			return a, nil
+		}
+		a.ytCookiesErr = ""
+		a.importErr = ""
+		a.importCookieIdx = len(cookieBrowserOptions) - 1 // select cookies.txt
+		a.screen = ScreenImport
+		q := strings.TrimSpace(a.importInput.Value())
+		if q != "" {
+			return a, tea.Batch(
+				a.setStatus(fmt.Sprintf("Saved %d YouTube cookies — fetching playlist...", count), false),
+				a.startImportFetch(q),
+			)
+		}
+		a.importInput.Focus()
+		return a, a.setStatus(fmt.Sprintf("Saved %d YouTube cookies! Paste a URL and press Enter", count), false)
+	}
+
+	var cmd tea.Cmd
+	a.ytCookiesInput, cmd = a.ytCookiesInput.Update(msg)
 	return a, cmd
 }

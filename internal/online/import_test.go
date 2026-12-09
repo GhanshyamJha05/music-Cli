@@ -3,6 +3,7 @@ package online
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -227,5 +228,47 @@ func TestCachedAudioPathAndPermanentErrors(t *testing.T) {
 	}
 	if isPermanentYtdlpError("ERROR: HTTP Error 503: Service Unavailable") {
 		t.Error("did not expect 503 to be classified as permanent error")
+	}
+}
+
+func TestParseAndSaveYouTubeCookies(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+
+	// 1. Copy as cURL (bash)
+	curlBash := `curl 'https://music.youtube.com/browse' \
+  -H 'accept: */*' \
+  -b 'VISITOR_INFO1_LIVE=v1; SID=sid123; SAPISID=sapisid456; __Secure-3PSID=sec789'`
+	count, savedPath, err := ParseAndSaveYouTubeCookies(curlBash)
+	if err != nil {
+		t.Fatalf("ParseAndSaveYouTubeCookies bash failed: %v", err)
+	}
+	if count != 4 {
+		t.Fatalf("expected 4 cookies saved, got %d", count)
+	}
+	data, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatalf("ReadFile saved cookies failed: %v", err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "# Netscape HTTP Cookie File") || !strings.Contains(text, ".youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsapisid456") {
+		t.Fatalf("unexpected Netscape cookies.txt content:\n%s", text)
+	}
+
+	// 2. Copy as cURL (cmd) on Windows
+	curlCmd := `curl ^"https://music.youtube.com/browse^" ^
+  -H ^"cookie: SID=cmdsid; SAPISID=cmdsapi^"`
+	count, _, err = ParseAndSaveYouTubeCookies(curlCmd)
+	if err != nil {
+		t.Fatalf("ParseAndSaveYouTubeCookies cmd failed: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 cookies from cmd curl, got %d", count)
+	}
+
+	// 3. Reject non-YouTube cookie string
+	if _, _, err := ParseAndSaveYouTubeCookies("Cookie: foo=bar; baz=qux"); err == nil {
+		t.Fatal("expected error for non-YouTube cookies")
 	}
 }

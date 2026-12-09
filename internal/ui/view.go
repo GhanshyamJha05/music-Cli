@@ -44,6 +44,8 @@ func (a *App) View() string {
 		b.WriteString(a.viewImportPreview())
 	case ScreenSpotifyAuth:
 		b.WriteString(a.viewSpotifyAuth())
+	case ScreenYTCookies:
+		b.WriteString(a.viewYTCookies())
 	}
 
 	// Sticky Mini-player for screens other than Home and NowPlaying
@@ -53,16 +55,29 @@ func (a *App) View() string {
 
 	// Status bar at bottom
 	if a.statusMsg != "" {
-		var s string
 		if a.statusIsError {
-			s = errorStyle.Render("✗ " + a.statusMsg)
+			b.WriteString("\n" + a.renderWrapped(errorStyle, "✗ "+a.statusMsg))
 		} else {
-			s = successStyle.Render("✓ " + a.statusMsg)
+			b.WriteString("\n" + a.renderWrapped(successStyle, "✓ "+a.statusMsg))
 		}
-		b.WriteString("\n" + s)
 	}
 
 	return b.String()
+}
+
+func (a *App) wrapWidth() int {
+	w := a.width - 4
+	if a.width <= 0 {
+		w = 76
+	}
+	if w < 30 {
+		w = 30
+	}
+	return w
+}
+
+func (a *App) renderWrapped(style lipgloss.Style, text string) string {
+	return style.Width(a.wrapWidth()).Render(text)
 }
 
 // ── Home ──────────────────────────────────────────────────────────────────────
@@ -860,18 +875,18 @@ func (a *App) viewImport() string {
 	b.WriteString("  " + keyHintStyle.Render("Spotify Account: ") + spotifyStatus + "\n\n")
 
 	if a.importErr != "" {
-		b.WriteString("  " + errorStyle.Render("✗ "+a.importErr) + "\n\n")
+		b.WriteString(a.renderWrapped(errorStyle.PaddingLeft(2), "✗ "+a.importErr) + "\n\n")
 	}
 
 	b.WriteString(dimItemStyle.Render("  Supported inputs:") + "\n")
 	b.WriteString(dimItemStyle.Render("    • YouTube / YT Music playlist or track URL (music.youtube.com/playlist?list=...)") + "\n")
-	b.WriteString(dimItemStyle.Render("    • YT Music Liked Music: press [ctrl+l] to fill list=LM (use [tab] to pick browser cookies)") + "\n")
+	b.WriteString(dimItemStyle.Render("    • YT Music Liked Music: [ctrl+l] fills list=LM · [ctrl+k] sets cookies (works with Chrome open!)") + "\n")
 	b.WriteString(dimItemStyle.Render("    • Spotify playlist / album / track URL (open.spotify.com/playlist/... or spotify.link/...)") + "\n")
 	b.WriteString(dimItemStyle.Render("    • Spotify Liked Songs: paste Exportify .csv / YourLibrary.json path, or [ctrl+o] to connect") + "\n\n")
 
 	b.WriteString(renderHints([]hint{
 		{"enter", "fetch tracks"}, {"tab", "browser cookies"},
-		{"ctrl+l", "YT Liked Music"}, {"ctrl+o", "Spotify login"}, {"esc", "back"},
+		{"ctrl+l", "YT Liked Music"}, {"ctrl+k", "YT cookies"}, {"ctrl+o", "Spotify login"}, {"esc", "back"},
 	}))
 	return b.String()
 }
@@ -1066,7 +1081,7 @@ func (a *App) viewSpotifyAuth() string {
 	b.WriteString("  " + inputStyle.Render(a.spotifyClientIDInput.View()) + "\n\n")
 
 	if a.spotifyAuthErr != "" {
-		b.WriteString("  " + errorStyle.Render("✗ "+a.spotifyAuthErr) + "\n\n")
+		b.WriteString(a.renderWrapped(errorStyle.PaddingLeft(2), "✗ "+a.spotifyAuthErr) + "\n\n")
 	}
 
 	b.WriteString(dimItemStyle.Render("  Tip: Don't have a Client ID? Press Esc and paste any public Spotify playlist URL,") + "\n")
@@ -1074,6 +1089,36 @@ func (a *App) viewSpotifyAuth() string {
 
 	b.WriteString(renderHints([]hint{
 		{"enter", "login in browser"}, {"esc", "back"},
+	}))
+	return b.String()
+}
+
+func (a *App) viewYTCookies() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("🍪  YouTube / YT Music Cookies Setup") + "\n")
+	b.WriteString(subtitleStyle.Render("  Needed for Liked Music (list=LM) & private playlists when Chrome/Edge locks its cookie DB") + "\n\n")
+
+	if p := online.DefaultCookiesFile(); p != "" {
+		b.WriteString("  " + successStyle.Render("✓ Saved cookies found: ") + dimItemStyle.Render(p) + "\n\n")
+	} else {
+		b.WriteString("  " + dimItemStyle.Render("Target file: "+online.CookiesFilePath()) + "\n\n")
+	}
+
+	b.WriteString(keyHintStyle.Render("  How to grab cookies in 5 seconds (no extensions, keep Chrome/Edge open):") + "\n")
+	b.WriteString(dimItemStyle.Render("    1. Open music.youtube.com in your browser (signed in)") + "\n")
+	b.WriteString(dimItemStyle.Render("    2. Press F12 -> Network tab -> reload page (F5)") + "\n")
+	b.WriteString(dimItemStyle.Render("    3. Right-click any music.youtube.com request -> Copy -> Copy as cURL") + "\n")
+	b.WriteString(dimItemStyle.Render("    4. Paste below and press Enter (or paste a cookies.txt file path)") + "\n\n")
+
+	b.WriteString("  " + keyHintStyle.Render("Paste cURL / Cookie header / cookies.txt path:") + "\n")
+	b.WriteString("  " + inputStyle.Render(a.ytCookiesInput.View()) + "\n\n")
+
+	if a.ytCookiesErr != "" {
+		b.WriteString(a.renderWrapped(errorStyle.PaddingLeft(2), "✗ "+a.ytCookiesErr) + "\n\n")
+	}
+
+	b.WriteString(renderHints([]hint{
+		{"enter", "save & use cookies"}, {"ctrl+d", "clear saved"}, {"esc", "back"},
 	}))
 	return b.String()
 }
