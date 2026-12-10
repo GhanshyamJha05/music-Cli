@@ -648,6 +648,13 @@ func (a *App) viewNowPlaying() (string, []Hint) {
 			b.WriteString(card)
 			return b.String(), []Hint{{"esc", "cancel"}}
 		}
+		if a.playErr != "" {
+			cardW := minInt(mainW, 70)
+			errBody := "\n" + t.Error.Width(maxInt(20, cardW-6)).Render(t.Glyphs.Cross+" "+a.playErr) + "\n\n" +
+				t.Muted.Render("Press [r] to retry, [>] for next track, or [7] to update cookies.") + "\n"
+			b.WriteString(RenderTitledPanel(t, "PLAYBACK ERROR", "", errBody, cardW, 7, true))
+			return b.String(), []Hint{{"r", "retry"}, {">", "next track"}, {"7", "import/cookies"}, {"esc/h", "back"}}
+		}
 		card := RenderTitledPanel(t, "NOW PLAYING STUDIO", "", "\n"+t.Title.Render("Nothing playing")+"\n\n"+t.Muted.Render("Pick a song from [1] Library, [5] Online Browse, or [6] Recommended.")+"\n", minInt(mainW, 64), 7, false)
 		b.WriteString(card)
 		return b.String(), []Hint{{"1", "library"}, {"5", "online"}, {"esc/h", "back"}, {"?", "help"}}

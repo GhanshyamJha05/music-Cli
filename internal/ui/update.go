@@ -103,12 +103,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.recLoading = false
 		if msg.err != nil {
 			a.nowPlayingSong = nil
+			a.playErr = msg.err.Error()
 			return a, a.setStatus("Download error: "+msg.err.Error(), true)
 		}
 		if err := a.pl.PlayCachedFile(msg.tempPath); err != nil {
 			a.nowPlayingSong = nil
+			a.playErr = err.Error()
 			return a, a.setStatus("Playback error: "+err.Error(), true)
 		}
+		a.playErr = ""
 		s := msg.song
 		a.nowPlayingSong = &s
 		if len(a.queueSongs) == 0 {
@@ -174,11 +177,16 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.onlineLoading = false
 		a.recLoading = false
 		if msg.err != nil {
+			a.nowPlayingSong = nil
+			a.playErr = msg.err.Error()
 			return a, a.setStatus("Play error: "+msg.err.Error(), true)
 		}
 		if err := a.pl.PlayCachedFile(msg.tempPath); err != nil {
+			a.nowPlayingSong = nil
+			a.playErr = err.Error()
 			return a, a.setStatus("Play error: "+err.Error(), true)
 		}
+		a.playErr = ""
 		s := online.TrackToSong(msg.track)
 		a.nowPlayingSong = &s
 		a.queueSongs = []library.Song{s}
@@ -1145,12 +1153,16 @@ func (a *App) updateNowPlaying(key string) (tea.Model, tea.Cmd) {
 		a.pl.Seek(15 * time.Second)
 		return a, a.setStatus("Seek +15s", false)
 	case "repeat", "R", "r":
+		if a.nowPlayingSong == nil && a.playErr != "" && len(a.queueSongs) > 0 {
+			return a, a.playCurrent()
+		}
 		return a, a.cycleLoopMode()
 	case "esc", "h":
 		if a.onlineLoading && a.nowPlayingSong == nil {
 			a.playGen++
 			a.onlineLoading = false
 		}
+		a.playErr = ""
 		back := a.prevScreen
 		if back == ScreenNowPlaying || back == ScreenNone {
 			back = ScreenHome
@@ -1326,6 +1338,7 @@ func (a *App) stopPlayback() tea.Cmd {
 	a.playGen++
 	a.onlineLoading = false
 	a.recLoading = false
+	a.playErr = ""
 	a.pl.Stop()
 	a.nowPlayingSong = nil
 	a.queueSongs = nil
@@ -1354,6 +1367,7 @@ func (a *App) playCurrent() tea.Cmd {
 	if a.queueIndex < 0 || a.queueIndex >= len(a.queueSongs) {
 		return nil
 	}
+	a.playErr = ""
 	a.queueCursor = a.queueIndex
 	a.playGen++
 	gen := a.playGen
@@ -1371,11 +1385,13 @@ func (a *App) playCurrent() tea.Cmd {
 	}
 
 	if err := validateAudioPath(song.FilePath); err != nil {
+		a.playErr = err.Error()
 		cmd := a.setStatus("Cannot play '"+song.Title+"': "+err.Error(), true)
 		a.nowPlayingSong = nil
 		return cmd
 	}
 	if err := a.pl.Play(song.FilePath); err != nil {
+		a.playErr = err.Error()
 		cmd := a.setStatus("Playback error: "+err.Error(), true)
 		a.nowPlayingSong = nil
 		return cmd

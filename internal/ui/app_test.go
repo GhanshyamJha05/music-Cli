@@ -680,3 +680,33 @@ func TestHomeInteractiveAndSidebarMouse(t *testing.T) {
 		t.Fatalf("expected sidebar click at Y=4 to open ScreenLibrary, got %v", app.screen)
 	}
 }
+
+func TestNowPlayingErrorPanelAndClear(t *testing.T) {
+	app := NewApp()
+	app.width = 90
+	app.height = 24
+	app.screen = ScreenNowPlaying
+	app.onlineLoading = true
+	app.playGen = 1
+
+	model, _ := app.Update(savedTrackReadyMsg{
+		gen: 1,
+		err: contextErrForTest("YouTube requires sign-in/cookies to stream this track"),
+	})
+	app = model.(*App)
+	out := app.View()
+	if !strings.Contains(out, "PLAYBACK ERROR") || !strings.Contains(out, "cookies") {
+		t.Fatalf("expected PLAYBACK ERROR panel in Now Playing, got:\n%s", out)
+	}
+
+	// Backing out clears playErr
+	model, _ = app.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	app = model.(*App)
+	if app.playErr != "" {
+		t.Errorf("expected Esc to clear playErr, got %q", app.playErr)
+	}
+}
+
+type contextErrForTest string
+
+func (e contextErrForTest) Error() string { return string(e) }

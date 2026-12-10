@@ -115,6 +115,36 @@ func retryDelay(attempt int) time.Duration {
 	return time.Duration(math.Pow(2, float64(attempt))) * time.Second
 }
 
+func ytdlpSearchArgs(maxResults int, query string) []string {
+	searchArg := fmt.Sprintf("ytsearch%d:%s", maxResults, query)
+	args := []string{
+		"--dump-single-json",
+		"--no-playlist",
+		"--quiet",
+		"--no-warnings",
+		"--flat-playlist",
+	}
+	if cookies := DefaultCookiesFile(); cookies != "" {
+		args = append(args, "--cookies", cookies)
+	}
+	return append(args, "--", searchArg)
+}
+
+func ytdlpDownloadArgs(outTemplate, webpageURL string) []string {
+	args := []string{
+		"--extract-audio",
+		"--audio-format", "mp3",
+		"--audio-quality", "5",
+		"--no-playlist",
+		"--quiet",
+		"--no-warnings",
+	}
+	if cookies := DefaultCookiesFile(); cookies != "" {
+		args = append(args, "--cookies", cookies)
+	}
+	return append(args, "-o", outTemplate, "--", webpageURL)
+}
+
 // YtdlpSearch searches YouTube via yt-dlp and returns up to maxResults tracks.
 // It does NOT download audio - it only extracts metadata + URL.
 // Retries up to maxRetries times with exponential backoff on transient errors.
@@ -126,8 +156,6 @@ func YtdlpSearch(query string, maxResults int) ([]OnlineTrack, error) {
 		maxResults = 10
 	}
 
-	searchArg := fmt.Sprintf("ytsearch%d:%s", maxResults, query)
-
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
@@ -135,15 +163,7 @@ func YtdlpSearch(query string, maxResults int) ([]OnlineTrack, error) {
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		cmd := exec.CommandContext(ctx, "yt-dlp",
-			"--dump-single-json",
-			"--no-playlist",
-			"--quiet",
-			"--no-warnings",
-			"--flat-playlist",
-			"--",
-			searchArg,
-		)
+		cmd := exec.CommandContext(ctx, "yt-dlp", ytdlpSearchArgs(maxResults, query)...)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
@@ -227,6 +247,7 @@ func isPermanentYtdlpError(stderr string) bool {
 		"this video has been removed",
 		"unsupported url",
 		"sign in to confirm",
+		"not a bot",
 		"members-only",
 		"copyright",
 	}
@@ -236,6 +257,18 @@ func isPermanentYtdlpError(stderr string) bool {
 		}
 	}
 	return false
+}
+
+func formatYtdlpDownloadError(stderr string, usedCookies bool) error {
+	lower := strings.ToLower(stderr)
+	if strings.Contains(lower, "sign in to confirm") || strings.Contains(lower, "not a bot") ||
+		strings.Contains(lower, "private video") || strings.Contains(lower, "sign in") {
+		if usedCookies {
+			return fmt.Errorf("YouTube rejected saved cookies (session expired?) — open [7] Import -> [Ctrl+K] to refresh cookies")
+		}
+		return fmt.Errorf("YouTube requires sign-in/cookies to stream this track — open [7] Import -> [Ctrl+K] to save cookies")
+	}
+	return fmt.Errorf("yt-dlp download error: %s", stderr)
 }
 
 // PrefetchTrack warms the local audio cache in the background for upcoming queue items.
@@ -303,17 +336,9 @@ func YtdlpDownloadTemp(webpageURL string) (string, error) {
 		outTemplate := filepath.Join(cacheDir, fmt.Sprintf("ytdlp_tmp_%s.%%(ext)s", hex.EncodeToString(randBytes)))
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		cmd := exec.CommandContext(ctx, "yt-dlp",
-			"--extract-audio",
-			"--audio-format", "mp3",
-			"--audio-quality", "5",
-			"--no-playlist",
-			"--quiet",
-			"--no-warnings",
-			"-o", outTemplate,
-			"--",
-			webpageURL,
-		)
+		dlArgs := ytdlpDownloadArgs(outTemplate, webpageURL)
+		usedCookies := DefaultCookiesFile() != ""
+		cmd := exec.CommandContext(ctx, "yt-dlp", dlArgs...)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		err := cmd.Run()
@@ -330,7 +355,7 @@ func YtdlpDownloadTemp(webpageURL string) (string, error) {
 			if ctx.Err() != nil {
 				lastErr = fmt.Errorf("yt-dlp download timed out after 3 minutes")
 			} else if errText != "" {
-				lastErr = fmt.Errorf("yt-dlp download error: %s", errText)
+				lastErr = formatYtdlpDownloadError(errText, usedCookies)
 				if isPermanentYtdlpError(errText) {
 					flight.err = lastErr
 					return "", lastErr

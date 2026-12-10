@@ -130,6 +130,7 @@ type App struct {
 	queueIndex     int
 	loopMode       LoopMode
 	shuffleMode    bool
+	playErr        string
 
 	// async generation counters to discard superseded background results
 	playGen       uint64
