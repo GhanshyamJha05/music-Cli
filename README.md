@@ -2,23 +2,23 @@
 
 A terminal-based music player with a clean, modern interface. Manage your local music library, create playlists, search YouTube, and stream music — all from the command line.
 
-![Go Version](https://img.shields.io/badge/Go-1.21+-00ADD8?style=flat&logo=go)
+![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ---
 
 ## Features
 
-- **Local Playback** — Play MP3, WAV, and FLAC files with full controls
-- **Library Management** — Add, remove, and search your music collection
-- **Playlists** — Create and manage custom playlists
+- **Studio TUI Shell** — Responsive multi-panel layout (left navigation rail + titled panels on wide terminals, compact top bar on narrow terminals), persistent player dock, `?` shortcuts overlay, and `:` / `Ctrl+P` Command Palette
+- **7 Live-Previewable Themes** — Press `T` for Theme Studio (`Catppuccin Mocha`, `Tokyo Night`, `Amber Studio`, `Gruvbox Warm`, `Rose Pine`, `Nord Frost`, `Emerald Vinyl`), saved automatically across sessions
+- **Real-Time Audio Visualizer & VU Meter** — Live 24-band Hann-windowed FFT spectrum & mirrored waveform driven by actual PCM audio samples, plus a stereo `L`/`R` peak VU meter
+- **Cassette, Vinyl & Cover Deck Views** — Press `c` in Now Playing to switch between procedural mosaic Cover Art, an animated Retro Cassette Tape deck, and a Spinning Vinyl Turntable with a progress-tracking tonearm
+- **Waveform Scrubber & Click-to-Seek** — SoundCloud-style variable-height waveform progress bar with keyboard (`←/→`, `[/]`) and mouse click-to-seek
+- **Local Playback & Queue Control** — Play MP3, WAV, and FLAC files with Shuffle (`z`), Repeat (`Off` / `All` / `One`), interactive Up Next queue jumping, and perceptual volume control
+- **Library Management & Master-Detail Playlists** — Live filtering (`/`), sorting (`o`), reordering (`K`/`J`), confirmation modals (`d`), and live playlist track previews
 - **URL & Liked Music Import** — Import YouTube, YouTube Music, and Spotify playlists/albums/tracks or Liked Music by URL (plus Exportify CSV / Spotify JSON)
-- **YouTube Streaming** — Search and stream from YouTube via yt-dlp
-- **Genre Recommendations** — Browse curated picks across 12+ genres
-- **Volume Control** — Adjustable volume with visual indicator
-- **Auto-Duration** — Song length detected automatically from file
-- **Rich TUI** — Beautiful terminal interface with color theme
-- **Persistent Data** — Library saved to disk, survives restarts
+- **YouTube Streaming & Genre Discovery** — Search and stream via `yt-dlp`, or browse curated picks across 12+ genres
+- **Accessibility & Fallbacks** — Honors `NO_COLOR`, `TERM=dumb`, `MUSIC_ASCII=1`, and `MUSIC_REDUCED_MOTION=1` with display-width-safe CJK/emoji alignment
 
 ---
 
@@ -121,61 +121,92 @@ brew install ffmpeg
 
 # Or with Go
 go run .
+
+# CLI flags & accessibility options
+./music-Cli --help
+./music-Cli --version
+./music-Cli --no-color        # also honors NO_COLOR=1 / TERM=dumb
+./music-Cli --ascii           # ASCII borders & symbols (also MUSIC_ASCII=1)
+./music-Cli --reduced-motion  # disable equalizer & spinner animations
+./music-Cli --no-mouse        # disable mouse capture
 ```
+
+### Terminal Compatibility
+
+- **Required**: Interactive TTY, UTF-8 (or `--ascii`), minimum grid **50×14** (recommended **84×24+** for persistent left navigation rail and side-by-side Now Playing queue).
+- **Enhanced**: Truecolor & adaptive light/dark palettes, mouse click/wheel navigation (hold `Shift` or your terminal's selection bypass modifier to select text), sub-cell progress bars (`▏▎▍▌▋▊▉█`), animated equalizer bars.
+- **Fallbacks**: Automatically honors `NO_COLOR`, `TERM=dumb`, `MUSIC_ASCII=1`, and `MUSIC_REDUCED_MOTION=1`. Below `50×14`, displays a resize prompt instead of breaking layout.
 
 ### Keyboard Shortcuts
 
-#### Global
+#### Global (when not typing in a text field)
 
 | Key | Action |
 |-----|--------|
-| `Ctrl+C` | Quit |
+| `0` | Home Studio dashboard |
+| `1`–`7` | Quick-jump to Library, Search, Playlists, Add Song, Online Browse, Recommended, Import |
+| `n` | Open Now Playing Studio |
+| `:` / `Ctrl+P` | Open Command Palette |
+| `T` | Open Theme Studio (7 palettes with live preview: Catppuccin Mocha, Tokyo Night, Amber Studio, Gruvbox Warm, Rose Pine, Nord Frost, Emerald Vinyl) |
+| `z` | Toggle Shuffle mode |
+| `v` | Cycle Visualizer mode (`Spectrum` / `Waveform` / `Minimal`) |
+| `c` | Cycle Deck view (`Cover` / `Cassette` / `Vinyl`) in Now Playing |
+| `?` / `F1` | Open Keyboard Shortcuts help overlay |
+| `Ctrl+C` | Quit cleanly |
 
 #### Home Screen
 
 | Key | Action |
 |-----|--------|
-| `1` | Library |
-| `2` | Search |
-| `3` | Playlists |
-| `4` | Add Song |
-| `5` | Online Browse |
-| `6` | Recommended |
-| `7` | Import URL / Liked |
-| `n` | Now Playing |
+| `↑`/`↓` or `k`/`j` | Navigate launchpad |
+| `Enter` | Open selected view |
+| `1`–`7` | Jump directly to section |
+| `Space` / `p` | Pause/Resume (when a track is loaded) |
+| `n` | Now Playing Studio |
 | `q` | Quit |
 
 #### Library / Playlist Detail
 
 | Key | Action |
 |-----|--------|
-| `↑`/`↓` or `k`/`j` | Navigate |
+| `↑`/`↓` or `k`/`j` | Navigate tracks |
+| `g`/`G` or `Home`/`End` | Jump to top / bottom |
+| `PgUp`/`PgDn` | Page scroll |
+| `/` | Live filter library (in Library; `Esc` clears) |
+| `o` | Cycle sort (`Order` / `Title` / `Artist` / `Duration`, in Library) |
 | `Enter` | Play song |
-| `Space` | Play song / Pause |
-| `p` | Pause/Resume |
+| `Space` / `p` | Pause/Resume |
 | `s` | Stop |
-| `Tab` / `>` | Skip to next track immediately |
+| `Tab` / `>` | Skip to next track |
 | `Shift+Tab` / `<` | Skip to previous track |
-| `K` / `Ctrl+↑` | Move selected song UP (reorder) |
-| `J` / `Ctrl+↓` | Move selected song DOWN (reorder) |
+| `K` / `Ctrl+↑` | Move selected song UP (when sorted by `Order`) |
+| `J` / `Ctrl+↓` | Move selected song DOWN (when sorted by `Order`) |
 | `a` | Add to playlist (Library) |
-| `d` / `r` | Remove song |
-| `r` | Loop mode toggle (Library) |
+| `d` | Remove song (opens confirmation dialog) |
+| `r` | Cycle loop mode (`Off` / `All` / `One`) |
 | `+`/`-` | Volume up/down |
-| `n` | Now Playing |
-| `h` | Back |
+| `n` | Now Playing Studio |
+| `Esc` / `h` | Back |
 
-#### Now Playing
+#### Now Playing Studio
 
 | Key | Action |
 |-----|--------|
 | `Space`/`p` | Pause/Resume |
-| `s` | Stop |
-| `>` | Next track |
-| `<` | Previous track |
+| `s` | Stop & clear queue |
+| `>` / `Tab` | Next track |
+| `<` / `Shift+Tab` | Previous track |
+| `↑`/`↓` + `Enter` | Browse & jump in Up Next queue |
+| `←`/`→` or `,`/`.` | Seek ±5 seconds |
+| `[` / `]` | Seek ±15 seconds |
+| `Mouse click` | Click anywhere on waveform scrubber to seek |
+| `z` | Toggle Shuffle |
+| `r` | Cycle loop (`Off` / `All` / `One`) |
+| `v` | Cycle visualizer (`Spectrum` / `Waveform` / `Minimal`) |
+| `c` | Cycle deck centerpiece (`Cover` / `Cassette` / `Vinyl`) |
 | `+`/`-` | Volume up/down |
 | `l` | Library |
-| `h` | Back |
+| `Esc` / `h` | Back |
 
 #### Search
 
@@ -320,12 +351,15 @@ music-Cli/
 │   │   ├── ytdlp.go                 # YouTube search, caching & prefetch via yt-dlp
 │   │   └── recommendations.go       # Genre-based recommendations
 │   ├── player/
+│   │   ├── analyzer.go              # Real-time 512-pt FFT spectrum & L/R VU analyzer
 │   │   └── player.go                # Audio playback engine (beep)
 │   └── ui/
-│       ├── app.go                   # App model + initialization
-│       ├── update.go                # Keyboard handling + state transitions
+│       ├── app.go                   # App model, tick loops & initialization
+│       ├── components.go            # Responsive shell, song table, player dock & modals
+│       ├── keymap.go                # Centralized keybindings & width-aware hint bar
+│       ├── update.go                # Keyboard/mouse handling & state transitions
 │       ├── view.go                  # Screen renderers
-│       └── styles.go                # Lipgloss styles + theme
+│       └── styles.go                # Semantic themes, glyphs, width helpers & widgets
 ├── go.mod
 ├── go.sum
 └── README.md
@@ -351,22 +385,19 @@ Cached downloads (auto-cleaned after 7 days):
 
 ---
 
-## Configuration
+## Configuration & Data Storage
 
-Currently, there is no configuration file. All settings are hardcoded:
+User library, cached downloads (auto-cleaned after 7 days), and UI theme preference (`ui_theme.txt`) are stored under `~/.music-Cli/` (or `%USERPROFILE%\.music-Cli\` on Windows):
 
 - Default volume: 70%
+- Default theme: `Catppuccin Mocha` (switchable via `T` and persisted in `ui_theme.txt`)
 - Cache cleanup: 7 days
 - Online search timeout: 60 seconds (retries up to 3 times with exponential backoff)
 - Download timeout: 3 minutes (retries up to 3 times with exponential backoff)
 
----
-
-## Development
-
 ### Requirements
 
-- Go 1.21+
+- Go 1.25+
 - yt-dlp (for online features)
 - ffmpeg (for audio extraction)
 
@@ -408,15 +439,16 @@ go test ./...
 
 ## Roadmap
 
-- [ ] Shuffle mode
-- [ ] Repeat modes (one/all/off)
-- [ ] Seek (jump to position)
+- [x] Shuffle mode
+- [x] Repeat modes (one/all/off)
+- [x] Seek (keyboard & waveform click-to-seek)
+- [x] Procedural cover art, Cassette & Vinyl decks
+- [x] Real-time FFT spectrum visualizer & stereo VU meter
+- [x] Persistent UI theme selection (`Theme Studio`)
 - [ ] Crossfade between tracks
-- [ ] Album art display
-- [ ] Lyrics support
-- [ ] Equalizer
+- [ ] Real album art thumbnail rendering (ID3 / YouTube)
+- [ ] Synced lyrics support (`.lrc` / LRCLIB)
 - [ ] Keyboard media key support
-- [ ] Configuration file
 - [ ] Plugin system
 
 ---

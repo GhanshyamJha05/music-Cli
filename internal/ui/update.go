@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,19 +13,18 @@ import (
 
 	"github.com/GhanshyamJha05/music-Cli/internal/library"
 	"github.com/GhanshyamJha05/music-Cli/internal/online"
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
 // ── Async messages ────────────────────────────────────────────────────────────
 
-// onlineResultsMsg carries results back from a goroutine search
 type onlineResultsMsg struct {
 	gen    uint64
 	tracks []online.OnlineTrack
 	err    error
 }
 
-// onlinePlayReadyMsg signals a yt-dlp download is done
 type onlinePlayReadyMsg struct {
 	gen      uint64
 	tempPath string
@@ -32,17 +32,14 @@ type onlinePlayReadyMsg struct {
 	err      error
 }
 
-// recResultsMsg carries recommended genre results separately
 type recResultsMsg struct {
 	gen    uint64
 	tracks []online.OnlineTrack
 	err    error
 }
 
-// songFinishedMsg is sent by the player's OnFinish callback
 type songFinishedMsg struct{}
 
-// savedTrackReadyMsg signals a saved online track has been re-downloaded
 type savedTrackReadyMsg struct {
 	gen      uint64
 	tempPath string
@@ -50,14 +47,12 @@ type savedTrackReadyMsg struct {
 	err      error
 }
 
-// importFetchMsg carries extracted tracks from a YouTube / YT Music / Spotify URL or file.
 type importFetchMsg struct {
 	gen    uint64
 	result *online.ImportPlaylistResult
 	err    error
 }
 
-// spotifyAuthDoneMsg signals completion of the Spotify OAuth PKCE flow.
 type spotifyAuthDoneMsg struct {
 	err error
 }
@@ -79,15 +74,30 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.tickActive = false
 		return a, nil
 
-	case songFinishedMsg:
-		if cmd := a.advanceQueue(); cmd != nil {
+	case vizTickMsg:
+		if a.needsVizTick() {
+			a.vizFrame++
+			a.vizTickActive = true
+			return a, vizTickCmd()
+		}
+		a.vizTickActive = false
+		return a, nil
+
+	case spinner.TickMsg:
+		if a.isLoading() && !a.reducedMotion {
+			var cmd tea.Cmd
+			a.spinner, cmd = a.spinner.Update(msg)
 			return a, cmd
 		}
 		return a, nil
 
+	case songFinishedMsg:
+		cmd := a.advanceQueue()
+		return a, tea.Batch(cmd, a.syncLoops())
+
 	case savedTrackReadyMsg:
 		if msg.gen != a.playGen {
-			return a, nil // superseded by Stop or a newer play request
+			return a, nil
 		}
 		a.onlineLoading = false
 		a.recLoading = false
@@ -105,27 +115,28 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.queueSongs = []library.Song{s}
 			a.queueIndex = 0
 		}
+		a.queueCursor = a.queueIndex
 		a.screen = ScreenNowPlaying
 		a.prefetchNextTrack()
-		return a, a.ensureTick()
+		return a, a.syncLoops()
 
 	case tea.WindowSizeMsg:
 		a.width = msg.Width
 		a.height = msg.Height
-		inputW := msg.Width - 10
-		if inputW < 20 {
-			inputW = 20
-		}
-		if inputW > 100 {
-			inputW = 100
-		}
+		mainW, _ := a.mainContentSize()
+		inputW := clampInt(mainW-6, 20, 70)
+		a.libFilterInput.Width = inputW
+		a.paletteInput.Width = clampInt(mainW-10, 20, 56)
 		a.searchInput.Width = inputW
 		a.onlineInput.Width = inputW
 		a.importInput.Width = inputW
 		a.createPLInput.Width = inputW
-		a.importPLNameInput.Width = inputW
+		a.importPLNameInput.Width = minInt(40, inputW)
 		a.spotifyClientIDInput.Width = inputW
 		a.ytCookiesInput.Width = inputW
+		for i := range a.addSongFields {
+			a.addSongFields[i].Width = inputW
+		}
 		return a, nil
 
 	case onlineResultsMsg:
@@ -171,13 +182,15 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		s := online.TrackToSong(msg.track)
 		a.nowPlayingSong = &s
 		a.queueSongs = []library.Song{s}
+		a.origQueueSongs = []library.Song{s}
 		a.queueIndex = 0
+		a.queueCursor = 0
 		a.screen = ScreenNowPlaying
-		return a, a.ensureTick()
+		return a, a.syncLoops()
 
 	case importFetchMsg:
 		if !a.importLoading || msg.gen != a.importGen {
-			return a, nil // cancelled or superseded
+			return a, nil
 		}
 		a.importLoading = false
 		if msg.err != nil {
@@ -200,10 +213,125 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.importInput.Focus()
 		return a, a.setStatus("Spotify connected! Paste Liked Songs or playlist URL", false)
 
+	case tea.MouseMsg:
+		return a.handleMouse(msg)
+
 	case tea.KeyMsg:
 		return a.handleKey(msg)
 	}
 	return a, nil
+}
+
+func (a *App) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if a.isTooSmall() || a.showHelp || a.showThemePicker || a.showPalette || a.confirmKind != confirmNone {
+		return a, nil
+	}
+	if msg.Action != tea.MouseActionPress {
+		return a, nil
+	}
+
+	switch msg.Button {
+	case tea.MouseButtonWheelUp:
+		return a.handleScrollStep(-1)
+	case tea.MouseButtonWheelDown:
+		return a.handleScrollStep(1)
+	case tea.MouseButtonLeft:
+		// Sidebar clicks on wide layout (header takes rows 0..1; nav rail starts at Y=2)
+		if a.isWideLayout() && msg.X < sidebarWidth {
+			var navTarget *navEntry
+			switch msg.Y {
+			case 3, 4, 5, 6:
+				navTarget = &primaryNav[msg.Y-3]
+			case 9, 10, 11, 12:
+				navTarget = &primaryNav[msg.Y-5]
+			case 15:
+				navTarget = &primaryNav[8]
+			}
+			if navTarget != nil {
+				return a.navigateByKey(navTarget.key)
+			}
+		}
+		// Click-to-seek on Now Playing waveform scrubber
+		if a.screen == ScreenNowPlaying && a.nowPlayingSong != nil && a.nowPlayingSong.Duration > 0 {
+			g := a.computeNowPlayingGeometry()
+			if msg.Y == g.scrubberY && msg.X >= g.scrubberX && msg.X < g.scrubberX+g.barW {
+				ratio := float64(msg.X-g.scrubberX) / float64(maxInt(1, g.barW-1))
+				if ratio < 0 {
+					ratio = 0
+				}
+				if ratio > 1 {
+					ratio = 1
+				}
+				targetSec := int(math.Round(ratio * float64(a.nowPlayingSong.Duration)))
+				a.pl.SeekTo(time.Duration(targetSec) * time.Second)
+				return a, a.setStatus("Seek to "+library.FormatDuration(targetSec), false)
+			}
+		}
+	}
+	return a, nil
+}
+
+func (a *App) handleScrollStep(delta int) (tea.Model, tea.Cmd) {
+	switch a.screen {
+	case ScreenHome:
+		a.homeCursor = clampCursor(a.homeCursor+delta, len(homeMenuItems))
+	case ScreenLibrary:
+		songs := a.libraryViewSongs()
+		a.libCursor = clampCursor(a.libCursor+delta, len(songs))
+	case ScreenSearch:
+		a.searchCursor = clampCursor(a.searchCursor+delta, len(a.searchResults))
+	case ScreenPlaylists:
+		a.playlistCursor = clampCursor(a.playlistCursor+delta, len(a.lib.Playlists))
+	case ScreenPlaylistDetail:
+		songs := a.lib.GetPlaylistSongs(a.activePlaylistID)
+		a.playlistDetCursor = clampCursor(a.playlistDetCursor+delta, len(songs))
+	case ScreenNowPlaying:
+		a.queueCursor = clampCursor(a.queueCursor+delta, len(a.queueSongs))
+	case ScreenOnlineResults:
+		a.onlineCursor = clampCursor(a.onlineCursor+delta, len(a.onlineResults))
+	case ScreenRecommended:
+		if a.recActiveGenre != nil {
+			a.recResCursor = clampCursor(a.recResCursor+delta, len(a.recResults))
+		} else {
+			a.recCursor = clampCursor(a.recCursor+delta, len(online.Genres))
+		}
+	case ScreenAddToPlaylist:
+		a.addToPLCursor = clampCursor(a.addToPLCursor+delta, len(a.lib.Playlists))
+	case ScreenImportPreview:
+		if a.importResult != nil {
+			a.importCursor = clampCursor(a.importCursor+delta, len(a.importResult.Tracks))
+		}
+	}
+	return a, nil
+}
+
+func clampCursor(idx, length int) int {
+	if length <= 0 {
+		return 0
+	}
+	if idx < 0 {
+		return 0
+	}
+	if idx >= length {
+		return length - 1
+	}
+	return idx
+}
+
+func (a *App) isTextInputFocused() bool {
+	switch a.screen {
+	case ScreenLibrary:
+		return a.libFiltering
+	case ScreenSearch:
+		return a.searchActive
+	case ScreenAddSong, ScreenCreatePlaylist, ScreenImport, ScreenSpotifyAuth, ScreenYTCookies:
+		return true
+	case ScreenOnlineSearch:
+		return a.onlineInput.Focused()
+	case ScreenImportPreview:
+		return a.importEditingPLName
+	}
+	return false
 }
 
 func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -215,12 +343,58 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, tea.Quit
 	}
 
-	// Delegate to screen-specific handlers
+	if a.isTooSmall() {
+		if key == "q" {
+			a.pl.Stop()
+			return a, tea.Quit
+		}
+		return a, nil
+	}
+
+	// Modals intercept keys in priority order
+	if a.confirmKind != confirmNone {
+		return a.updateConfirmModal(key)
+	}
+	if a.showThemePicker {
+		return a.updateThemePicker(key)
+	}
+	if a.showPalette {
+		return a.updateCommandPalette(msg)
+	}
+	if a.showHelp {
+		switch key {
+		case "esc", "?", "q", "f1", "enter":
+			a.showHelp = false
+		}
+		return a, nil
+	}
+
+	// Global shortcuts when not typing in a text field
+	if !a.isTextInputFocused() {
+		switch key {
+		case "?", "f1":
+			a.showHelp = true
+			return a, nil
+		case "T":
+			a.openThemePicker()
+			return a, nil
+		case ":", "ctrl+p":
+			a.openCommandPalette()
+			return a, nil
+		case "z":
+			return a, a.toggleShuffle()
+		case "0", "1", "2", "3", "4", "5", "6", "7":
+			if !a.isLoading() {
+				return a.navigateByKey(key)
+			}
+		}
+	}
+
 	switch a.screen {
 	case ScreenHome:
 		return a.updateHome(key)
 	case ScreenLibrary:
-		return a.updateLibrary(key)
+		return a.updateLibrary(msg)
 	case ScreenSearch:
 		return a.updateSearch(msg)
 	case ScreenPlaylists:
@@ -253,25 +427,31 @@ func (a *App) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-// ── Home ────────────────────────────────────────────────────────────────────
-
-func (a *App) updateHome(key string) (tea.Model, tea.Cmd) {
+func (a *App) navigateByKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
+	case "0":
+		a.screen = ScreenHome
 	case "1":
 		a.screen = ScreenLibrary
+		a.libFiltering = false
+		a.libFilterInput.Blur()
 	case "2":
 		a.screen = ScreenSearch
+		a.searchActive = true
 		a.searchInput.Focus()
-		a.searchResults = nil
 		a.searchCursor = 0
+		if q := strings.TrimSpace(a.searchInput.Value()); q != "" {
+			a.searchResults = a.lib.Search(q)
+		} else {
+			a.searchResults = nil
+		}
 	case "3":
 		a.screen = ScreenPlaylists
-		a.playlistCursor = 0
+		a.playlistCursor = clampCursor(a.playlistCursor, len(a.lib.Playlists))
 	case "4":
 		a.screen = ScreenAddSong
 		a.resetAddSongForm()
 	case "5":
-		// only enter if not already loading
 		if !a.onlineLoading {
 			if err := online.CheckDeps(); err != nil {
 				return a, a.setStatus("Online features unavailable: "+err.Error(), true)
@@ -294,11 +474,211 @@ func (a *App) updateHome(key string) (tea.Model, tea.Cmd) {
 		a.recErr = ""
 		a.recLoading = false
 	case "7":
-		a.openImportScreen(ScreenHome)
+		a.openImportScreen(a.screen)
+	case "n":
+		if a.nowPlayingSong != nil {
+			a.prevScreen = a.screen
+			a.screen = ScreenNowPlaying
+		}
+	}
+	return a, nil
+}
+
+// ── Theme Picker & Command Palette ────────────────────────────────────────────
+
+func (a *App) updateThemePicker(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "q":
+		a.themePreset = a.themeBefore
+		a.rebuildTheme()
+		a.showThemePicker = false
+	case "up", "k":
+		a.themeCursor = (a.themeCursor - 1 + len(allThemes)) % len(allThemes)
+		a.themePreset = ThemePreset(a.themeCursor)
+		a.rebuildTheme()
+	case "down", "j", "T":
+		a.themeCursor = (a.themeCursor + 1) % len(allThemes)
+		a.themePreset = ThemePreset(a.themeCursor)
+		a.rebuildTheme()
+	case "enter":
+		a.themePreset = ThemePreset(a.themeCursor)
+		a.rebuildTheme()
+		SaveThemePreset(a.themePreset)
+		a.showThemePicker = false
+		return a, a.setStatus("Saved theme: "+a.theme.Name, false)
+	}
+	return a, nil
+}
+
+func (a *App) updateCommandPalette(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	cmds := a.filteredPaletteCommands()
+
+	switch key {
+	case "esc":
+		a.showPalette = false
+		a.paletteInput.Blur()
+		return a, nil
+	case "up":
+		a.paletteCursor = clampCursor(a.paletteCursor-1, len(cmds))
+		return a, nil
+	case "down":
+		a.paletteCursor = clampCursor(a.paletteCursor+1, len(cmds))
+		return a, nil
+	case "enter":
+		a.showPalette = false
+		a.paletteInput.Blur()
+		if len(cmds) > 0 && a.paletteCursor < len(cmds) {
+			return a.executePaletteCommand(cmds[a.paletteCursor].id)
+		}
+		return a, nil
+	}
+
+	var cmd tea.Cmd
+	a.paletteInput, cmd = a.paletteInput.Update(msg)
+	a.paletteCursor = 0
+	return a, cmd
+}
+
+func (a *App) executePaletteCommand(id string) (tea.Model, tea.Cmd) {
+	switch id {
+	case "nav:home":
+		return a.navigateByKey("0")
+	case "nav:library":
+		return a.navigateByKey("1")
+	case "nav:search":
+		return a.navigateByKey("2")
+	case "nav:playlists":
+		return a.navigateByKey("3")
+	case "nav:add":
+		return a.navigateByKey("4")
+	case "nav:online":
+		return a.navigateByKey("5")
+	case "nav:genres":
+		return a.navigateByKey("6")
+	case "nav:import":
+		return a.navigateByKey("7")
+	case "nav:player":
+		if a.nowPlayingSong == nil {
+			return a, a.setStatus("No track loaded yet", true)
+		}
+		return a.navigateByKey("n")
+	case "play:pause":
+		a.pl.Pause()
+		if a.pl.IsPaused() {
+			return a, a.setStatus("Paused", false)
+		}
+		return a, tea.Batch(a.setStatus("Resumed", false), a.syncLoops())
+	case "play:next":
+		return a, a.advanceQueue()
+	case "play:prev":
+		return a, a.rewindQueue()
+	case "play:stop":
+		return a, a.stopPlayback()
+	case "play:shuffle":
+		return a, a.toggleShuffle()
+	case "play:loop":
+		return a, a.cycleLoopMode()
+	case "ui:viz":
+		a.vizMode = VizMode((int(a.vizMode) + 1) % 3)
+		return a, a.setStatus("Visualizer: "+a.vizMode.Label(), false)
+	case "ui:deck":
+		a.deckMode = DeckMode((int(a.deckMode) + 1) % 3)
+		return a, a.setStatus("Deck: "+a.deckMode.Label(), false)
+	case "ui:theme":
+		a.openThemePicker()
+	case "ui:help":
+		a.showHelp = true
+	}
+	return a, nil
+}
+
+// ── Confirm Modal ─────────────────────────────────────────────────────────────
+
+func (a *App) updateConfirmModal(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "n", "N":
+		a.confirmKind = confirmNone
+		return a, nil
+	case "y", "Y":
+		return a.executeConfirmModal()
+	case "left", "right", "tab", "h", "l":
+		a.confirmYes = !a.confirmYes
+		return a, nil
+	case "enter":
+		if a.confirmYes {
+			return a.executeConfirmModal()
+		}
+		a.confirmKind = confirmNone
+		return a, nil
+	}
+	return a, nil
+}
+
+func (a *App) executeConfirmModal() (tea.Model, tea.Cmd) {
+	kind := a.confirmKind
+	targetID := a.confirmTargetID
+	targetName := a.confirmTargetName
+	a.confirmKind = confirmNone
+	a.confirmTargetID = ""
+	a.confirmTargetName = ""
+	a.confirmYes = false
+
+	switch kind {
+	case confirmRemoveSong:
+		if _, err := a.lib.RemoveSong(targetID); err != nil {
+			return a, a.setStatus("Remove error: "+err.Error(), true)
+		}
+		songs := a.libraryViewSongs()
+		a.libCursor = clampCursor(a.libCursor, len(songs))
+		return a, a.setStatus("Removed: "+targetName, false)
+
+	case confirmDeletePlaylist:
+		if _, err := a.lib.DeletePlaylist(targetID); err != nil {
+			return a, a.setStatus("Delete error: "+err.Error(), true)
+		}
+		a.playlistCursor = clampCursor(a.playlistCursor, len(a.lib.Playlists))
+		return a, a.setStatus("Deleted playlist: "+targetName, false)
+
+	case confirmRemoveFromPlaylist:
+		if _, err := a.lib.RemoveFromPlaylist(a.activePlaylistID, targetID); err != nil {
+			return a, a.setStatus("Remove error: "+err.Error(), true)
+		}
+		remaining := a.lib.GetPlaylistSongs(a.activePlaylistID)
+		a.playlistDetCursor = clampCursor(a.playlistDetCursor, len(remaining))
+		return a, a.setStatus("Removed from playlist: "+targetName, false)
+	}
+	return a, nil
+}
+
+// ── Home ────────────────────────────────────────────────────────────────────
+
+func (a *App) updateHome(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "up", "k":
+		a.homeCursor = clampCursor(a.homeCursor-1, len(homeMenuItems))
+	case "down", "j":
+		a.homeCursor = clampCursor(a.homeCursor+1, len(homeMenuItems))
+	case "home", "g":
+		a.homeCursor = 0
+	case "end", "G":
+		a.homeCursor = len(homeMenuItems) - 1
+	case "enter":
+		if a.homeCursor >= 0 && a.homeCursor < len(homeMenuItems) {
+			return a.navigateByKey(homeMenuItems[a.homeCursor].key)
+		}
 	case "n":
 		if a.nowPlayingSong != nil {
 			a.prevScreen = ScreenHome
 			a.screen = ScreenNowPlaying
+		}
+	case " ", "p":
+		if a.nowPlayingSong != nil {
+			a.pl.Pause()
+			if a.pl.IsPaused() {
+				return a, a.setStatus("Paused", false)
+			}
+			return a, tea.Batch(a.setStatus("Resumed", false), a.syncLoops())
 		}
 	case "q":
 		a.pl.Stop()
@@ -309,17 +689,53 @@ func (a *App) updateHome(key string) (tea.Model, tea.Cmd) {
 
 // ── Library ──────────────────────────────────────────────────────────────────
 
-func (a *App) updateLibrary(key string) (tea.Model, tea.Cmd) {
-	songs := a.lib.Songs
+func (a *App) updateLibrary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	if a.libFiltering {
+		switch key {
+		case "esc":
+			a.libFiltering = false
+			a.libFilterInput.SetValue("")
+			a.libFilterInput.Blur()
+			a.libCursor = 0
+			return a, nil
+		case "enter", "down":
+			a.libFiltering = false
+			a.libFilterInput.Blur()
+			a.libCursor = clampCursor(a.libCursor, len(a.libraryViewSongs()))
+			return a, nil
+		default:
+			var cmd tea.Cmd
+			a.libFilterInput, cmd = a.libFilterInput.Update(msg)
+			a.libCursor = 0
+			return a, cmd
+		}
+	}
+
+	songs := a.libraryViewSongs()
+	a.libCursor = clampCursor(a.libCursor, len(songs))
+
 	switch key {
+	case "/":
+		a.libFiltering = true
+		a.libFilterInput.Focus()
+	case "o":
+		a.libSort = SortMode((int(a.libSort) + 1) % 4)
+		a.libCursor = 0
+		return a, a.setStatus("Sorted by "+a.libSort.Label(), false)
 	case "up", "k":
-		if a.libCursor > 0 {
-			a.libCursor--
-		}
+		a.libCursor = clampCursor(a.libCursor-1, len(songs))
 	case "down", "j":
-		if a.libCursor < len(songs)-1 {
-			a.libCursor++
-		}
+		a.libCursor = clampCursor(a.libCursor+1, len(songs))
+	case "pgup", "ctrl+u":
+		a.libCursor = clampCursor(a.libCursor-8, len(songs))
+	case "pgdown", "ctrl+d":
+		a.libCursor = clampCursor(a.libCursor+8, len(songs))
+	case "home", "g":
+		a.libCursor = 0
+	case "end", "G":
+		a.libCursor = clampCursor(len(songs)-1, len(songs))
 	case "enter":
 		if len(songs) > 0 {
 			a.prevScreen = ScreenLibrary
@@ -327,17 +743,17 @@ func (a *App) updateLibrary(key string) (tea.Model, tea.Cmd) {
 			return a, a.playFromList(songs, a.libCursor)
 		}
 	case ">", "tab":
-		// Quick skip to next track immediately
 		if len(a.queueSongs) > 0 {
 			return a, a.advanceQueue()
 		}
 	case "<", "shift+tab":
-		// Quick skip to previous track immediately
 		if len(a.queueSongs) > 0 {
 			return a, a.rewindQueue()
 		}
 	case "K", "ctrl+up":
-		// Move song up in order
+		if a.libSort != SortCustom || strings.TrimSpace(a.libFilterInput.Value()) != "" {
+			return a, a.setStatus("Switch to Order sort (o) and clear filter to reorder", true)
+		}
 		if a.libCursor > 0 && len(songs) > 1 {
 			if a.lib.MoveSong(a.libCursor, a.libCursor-1) {
 				a.libCursor--
@@ -345,7 +761,9 @@ func (a *App) updateLibrary(key string) (tea.Model, tea.Cmd) {
 			}
 		}
 	case "J", "ctrl+down":
-		// Move song down in order
+		if a.libSort != SortCustom || strings.TrimSpace(a.libFilterInput.Value()) != "" {
+			return a, a.setStatus("Switch to Order sort (o) and clear filter to reorder", true)
+		}
 		if a.libCursor < len(songs)-1 && len(songs) > 1 {
 			if a.lib.MoveSong(a.libCursor, a.libCursor+1) {
 				a.libCursor++
@@ -357,7 +775,7 @@ func (a *App) updateLibrary(key string) (tea.Model, tea.Cmd) {
 		if a.pl.IsPaused() {
 			return a, a.setStatus("Paused", false)
 		}
-		return a, a.setStatus("Resumed", false)
+		return a, tea.Batch(a.setStatus("Resumed", false), a.syncLoops())
 	case "s":
 		return a, a.stopPlayback()
 	case "plus", "=", "+":
@@ -369,26 +787,16 @@ func (a *App) updateLibrary(key string) (tea.Model, tea.Cmd) {
 		pct := int(math.Round(a.pl.GetVolume() * 100))
 		return a, a.setStatus(fmt.Sprintf("Volume: %d%%", pct), false)
 	case "repeat", "R", "r":
-		switch a.loopMode {
-		case LoopOff:
-			a.loopMode = LoopAll
-			return a, a.setStatus("Loop: All Tracks (🔁)", false)
-		case LoopAll:
-			a.loopMode = LoopOne
-			return a, a.setStatus("Loop: Current Track (🔂)", false)
-		case LoopOne:
-			a.loopMode = LoopOff
-			return a, a.setStatus("Loop: Off", false)
-		}
+		return a, a.cycleLoopMode()
 	case "d":
 		if len(songs) > 0 {
-			if _, err := a.lib.RemoveSong(songs[a.libCursor].ID); err != nil {
-				return a, a.setStatus("Remove error: "+err.Error(), true)
-			}
-			if a.libCursor >= len(a.lib.Songs) && a.libCursor > 0 {
-				a.libCursor--
-			}
-			return a, a.setStatus("Song removed", false)
+			target := songs[a.libCursor]
+			a.confirmKind = confirmRemoveSong
+			a.confirmTitle = "Remove Song"
+			a.confirmMessage = fmt.Sprintf("Remove %q from your library? It will also be removed from playlists.", target.Title)
+			a.confirmTargetID = target.ID
+			a.confirmTargetName = target.Title
+			a.confirmYes = false
 		}
 	case "a":
 		if len(songs) > 0 {
@@ -402,7 +810,14 @@ func (a *App) updateLibrary(key string) (tea.Model, tea.Cmd) {
 			a.prevScreen = ScreenLibrary
 			a.screen = ScreenNowPlaying
 		}
-	case "esc", "h":
+	case "esc":
+		if strings.TrimSpace(a.libFilterInput.Value()) != "" {
+			a.libFilterInput.SetValue("")
+			a.libCursor = 0
+			return a, nil
+		}
+		a.screen = ScreenHome
+	case "h":
 		a.screen = ScreenHome
 	}
 	return a, nil
@@ -418,7 +833,7 @@ func (a *App) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			a.searchActive = false
 			a.searchInput.Blur()
-		case "enter":
+		case "enter", "down":
 			q := strings.TrimSpace(a.searchInput.Value())
 			if q != "" {
 				a.searchResults = a.lib.Search(q)
@@ -429,29 +844,42 @@ func (a *App) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		default:
 			var cmd tea.Cmd
 			a.searchInput, cmd = a.searchInput.Update(msg)
+			q := strings.TrimSpace(a.searchInput.Value())
+			if q == "" {
+				a.searchResults = nil
+			} else {
+				a.searchResults = a.lib.Search(q)
+			}
+			a.searchCursor = 0
 			return a, cmd
 		}
 		return a, nil
 	}
 
-	// browsing results
 	switch key {
 	case "/":
 		a.searchActive = true
 		a.searchInput.Focus()
 	case "up", "k":
-		if a.searchCursor > 0 {
-			a.searchCursor--
-		}
+		a.searchCursor = clampCursor(a.searchCursor-1, len(a.searchResults))
 	case "down", "j":
-		if len(a.searchResults) > 0 && a.searchCursor < len(a.searchResults)-1 {
-			a.searchCursor++
-		}
+		a.searchCursor = clampCursor(a.searchCursor+1, len(a.searchResults))
+	case "home", "g":
+		a.searchCursor = 0
+	case "end", "G":
+		a.searchCursor = clampCursor(len(a.searchResults)-1, len(a.searchResults))
 	case "enter":
 		if len(a.searchResults) > 0 && a.searchCursor < len(a.searchResults) {
 			a.prevScreen = ScreenSearch
 			a.screen = ScreenNowPlaying
 			return a, a.playFromList(a.searchResults, a.searchCursor)
+		}
+	case "a":
+		if len(a.searchResults) > 0 && a.searchCursor < len(a.searchResults) {
+			a.addToPLSongID = a.searchResults[a.searchCursor].ID
+			a.prevScreen = ScreenSearch
+			a.addToPLCursor = 0
+			a.screen = ScreenAddToPlaylist
 		}
 	case "n":
 		if a.nowPlayingSong != nil {
@@ -468,15 +896,17 @@ func (a *App) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (a *App) updatePlaylists(key string) (tea.Model, tea.Cmd) {
 	pls := a.lib.Playlists
+	a.playlistCursor = clampCursor(a.playlistCursor, len(pls))
+
 	switch key {
 	case "up", "k":
-		if a.playlistCursor > 0 {
-			a.playlistCursor--
-		}
+		a.playlistCursor = clampCursor(a.playlistCursor-1, len(pls))
 	case "down", "j":
-		if a.playlistCursor < len(pls)-1 {
-			a.playlistCursor++
-		}
+		a.playlistCursor = clampCursor(a.playlistCursor+1, len(pls))
+	case "home", "g":
+		a.playlistCursor = 0
+	case "end", "G":
+		a.playlistCursor = clampCursor(len(pls)-1, len(pls))
 	case "enter":
 		if len(pls) > 0 && a.playlistCursor < len(pls) {
 			a.activePlaylistID = pls[a.playlistCursor].ID
@@ -491,13 +921,13 @@ func (a *App) updatePlaylists(key string) (tea.Model, tea.Cmd) {
 		a.openImportScreen(ScreenPlaylists)
 	case "d":
 		if len(pls) > 0 && a.playlistCursor < len(pls) {
-			if _, err := a.lib.DeletePlaylist(pls[a.playlistCursor].ID); err != nil {
-				return a, a.setStatus("Delete error: "+err.Error(), true)
-			}
-			if a.playlistCursor >= len(a.lib.Playlists) && a.playlistCursor > 0 {
-				a.playlistCursor--
-			}
-			return a, a.setStatus("Playlist deleted", false)
+			target := pls[a.playlistCursor]
+			a.confirmKind = confirmDeletePlaylist
+			a.confirmTitle = "Delete Playlist"
+			a.confirmMessage = fmt.Sprintf("Delete playlist %q (%d songs)? Songs stay in your library.", target.Name, len(target.SongIDs))
+			a.confirmTargetID = target.ID
+			a.confirmTargetName = target.Name
+			a.confirmYes = false
 		}
 	case "n":
 		if a.nowPlayingSong != nil {
@@ -520,15 +950,21 @@ func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	songs := a.lib.GetPlaylistSongs(pl.ID)
+	a.playlistDetCursor = clampCursor(a.playlistDetCursor, len(songs))
+
 	switch key {
 	case "up", "k":
-		if a.playlistDetCursor > 0 {
-			a.playlistDetCursor--
-		}
+		a.playlistDetCursor = clampCursor(a.playlistDetCursor-1, len(songs))
 	case "down", "j":
-		if a.playlistDetCursor < len(songs)-1 {
-			a.playlistDetCursor++
-		}
+		a.playlistDetCursor = clampCursor(a.playlistDetCursor+1, len(songs))
+	case "pgup", "ctrl+u":
+		a.playlistDetCursor = clampCursor(a.playlistDetCursor-8, len(songs))
+	case "pgdown", "ctrl+d":
+		a.playlistDetCursor = clampCursor(a.playlistDetCursor+8, len(songs))
+	case "home", "g":
+		a.playlistDetCursor = 0
+	case "end", "G":
+		a.playlistDetCursor = clampCursor(len(songs)-1, len(songs))
 	case "enter":
 		if len(songs) > 0 {
 			a.prevScreen = ScreenPlaylistDetail
@@ -562,7 +998,7 @@ func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
 		if a.pl.IsPaused() {
 			return a, a.setStatus("Paused", false)
 		}
-		return a, a.setStatus("Resumed", false)
+		return a, tea.Batch(a.setStatus("Resumed", false), a.syncLoops())
 	case "s":
 		return a, a.stopPlayback()
 	case "plus", "=", "+":
@@ -574,27 +1010,16 @@ func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
 		pct := int(math.Round(a.pl.GetVolume() * 100))
 		return a, a.setStatus(fmt.Sprintf("Volume: %d%%", pct), false)
 	case "repeat", "R", "r":
-		switch a.loopMode {
-		case LoopOff:
-			a.loopMode = LoopAll
-			return a, a.setStatus("Loop: All Tracks (🔁)", false)
-		case LoopAll:
-			a.loopMode = LoopOne
-			return a, a.setStatus("Loop: Current Track (🔂)", false)
-		case LoopOne:
-			a.loopMode = LoopOff
-			return a, a.setStatus("Loop: Off", false)
-		}
+		return a, a.cycleLoopMode()
 	case "d":
 		if len(songs) > 0 {
-			if _, err := a.lib.RemoveFromPlaylist(pl.ID, songs[a.playlistDetCursor].ID); err != nil {
-				return a, a.setStatus("Remove error: "+err.Error(), true)
-			}
-			remaining := a.lib.GetPlaylistSongs(pl.ID)
-			if a.playlistDetCursor >= len(remaining) && a.playlistDetCursor > 0 {
-				a.playlistDetCursor--
-			}
-			return a, a.setStatus("Removed from playlist", false)
+			target := songs[a.playlistDetCursor]
+			a.confirmKind = confirmRemoveFromPlaylist
+			a.confirmTitle = "Remove from Playlist"
+			a.confirmMessage = fmt.Sprintf("Remove %q from %q?", target.Title, pl.Name)
+			a.confirmTargetID = target.ID
+			a.confirmTargetName = target.Title
+			a.confirmYes = false
 		}
 	case "n":
 		if a.nowPlayingSong != nil {
@@ -609,14 +1034,90 @@ func (a *App) updatePlaylistDetail(key string) (tea.Model, tea.Cmd) {
 
 // ── Now Playing ───────────────────────────────────────────────────────────────
 
+func (a *App) cycleLoopMode() tea.Cmd {
+	switch a.loopMode {
+	case LoopOff:
+		a.loopMode = LoopAll
+		return a.setStatus("Loop: All Tracks", false)
+	case LoopAll:
+		a.loopMode = LoopOne
+		return a.setStatus("Loop: Current Track", false)
+	case LoopOne:
+		a.loopMode = LoopOff
+		return a.setStatus("Loop: Off", false)
+	}
+	return nil
+}
+
+func (a *App) toggleShuffle() tea.Cmd {
+	a.shuffleMode = !a.shuffleMode
+	if len(a.queueSongs) <= 1 {
+		if a.shuffleMode {
+			return a.setStatus("Shuffle: On", false)
+		}
+		return a.setStatus("Shuffle: Off", false)
+	}
+
+	current := a.queueSongs[a.queueIndex]
+	if a.shuffleMode {
+		if len(a.origQueueSongs) == 0 {
+			a.origQueueSongs = make([]library.Song, len(a.queueSongs))
+			copy(a.origQueueSongs, a.queueSongs)
+		}
+		// Keep currently playing song at index 0 and shuffle remaining tracks
+		rest := make([]library.Song, 0, len(a.queueSongs)-1)
+		for i, s := range a.queueSongs {
+			if i != a.queueIndex {
+				rest = append(rest, s)
+			}
+		}
+		r := rand.New(rand.NewSource(time.Now().UnixNano()))
+		r.Shuffle(len(rest), func(i, j int) {
+			rest[i], rest[j] = rest[j], rest[i]
+		})
+		a.queueSongs = append([]library.Song{current}, rest...)
+		a.queueIndex = 0
+		a.queueCursor = 0
+		return a.setStatus("Shuffle: On", false)
+	}
+
+	if len(a.origQueueSongs) > 0 {
+		a.queueSongs = make([]library.Song, len(a.origQueueSongs))
+		copy(a.queueSongs, a.origQueueSongs)
+		for i, s := range a.queueSongs {
+			if s.ID == current.ID && s.Title == current.Title {
+				a.queueIndex = i
+				break
+			}
+		}
+		a.queueCursor = a.queueIndex
+	}
+	return a.setStatus("Shuffle: Off", false)
+}
+
 func (a *App) updateNowPlaying(key string) (tea.Model, tea.Cmd) {
 	switch key {
+	case "up", "k":
+		a.queueCursor = clampCursor(a.queueCursor-1, len(a.queueSongs))
+	case "down", "j":
+		a.queueCursor = clampCursor(a.queueCursor+1, len(a.queueSongs))
+	case "enter":
+		if len(a.queueSongs) > 0 && a.queueCursor >= 0 && a.queueCursor < len(a.queueSongs) {
+			a.queueIndex = a.queueCursor
+			return a, a.playCurrent()
+		}
+	case "v":
+		a.vizMode = VizMode((int(a.vizMode) + 1) % 3)
+		return a, a.setStatus("Visualizer: "+a.vizMode.Label(), false)
+	case "c":
+		a.deckMode = DeckMode((int(a.deckMode) + 1) % 3)
+		return a, a.setStatus("Deck: "+a.deckMode.Label(), false)
 	case "p", " ":
 		a.pl.Pause()
 		if a.pl.IsPaused() {
 			return a, a.setStatus("Paused", false)
 		}
-		return a, a.setStatus("Resumed", false)
+		return a, tea.Batch(a.setStatus("Resumed", false), a.syncLoops())
 	case "s":
 		return a, a.stopPlayback()
 	case ">", "tab":
@@ -633,30 +1134,23 @@ func (a *App) updateNowPlaying(key string) (tea.Model, tea.Cmd) {
 		return a, a.setStatus(fmt.Sprintf("Volume: %d%%", pct), false)
 	case "left", ",":
 		a.pl.Seek(-5 * time.Second)
-		return a, a.setStatus("◀◀ -5s", false)
+		return a, a.setStatus("Seek -5s", false)
 	case "right", ".":
 		a.pl.Seek(5 * time.Second)
-		return a, a.setStatus("▶▶ +5s", false)
+		return a, a.setStatus("Seek +5s", false)
 	case "[":
 		a.pl.Seek(-15 * time.Second)
-		return a, a.setStatus("◀◀ -15s", false)
+		return a, a.setStatus("Seek -15s", false)
 	case "]":
 		a.pl.Seek(15 * time.Second)
-		return a, a.setStatus("▶▶ +15s", false)
+		return a, a.setStatus("Seek +15s", false)
 	case "repeat", "R", "r":
-		switch a.loopMode {
-		case LoopOff:
-			a.loopMode = LoopAll
-			return a, a.setStatus("Loop: All Tracks (🔁)", false)
-		case LoopAll:
-			a.loopMode = LoopOne
-			return a, a.setStatus("Loop: Current Track (🔂)", false)
-		case LoopOne:
-			a.loopMode = LoopOff
-			return a, a.setStatus("Loop: Off", false)
-		}
+		return a, a.cycleLoopMode()
 	case "esc", "h":
-		// go back — never recurse into NowPlaying
+		if a.onlineLoading && a.nowPlayingSong == nil {
+			a.playGen++
+			a.onlineLoading = false
+		}
 		back := a.prevScreen
 		if back == ScreenNowPlaying || back == ScreenNone {
 			back = ScreenHome
@@ -695,7 +1189,6 @@ func (a *App) updateAddSong(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.addSongFields[a.addSongFocus], cmd = a.addSongFields[a.addSongFocus].Update(msg)
 			return a, cmd
 		}
-		// submit
 		title := strings.TrimSpace(a.addSongFields[0].Value())
 		artist := strings.TrimSpace(a.addSongFields[1].Value())
 		album := strings.TrimSpace(a.addSongFields[2].Value())
@@ -713,7 +1206,6 @@ func (a *App) updateAddSong(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, a.setStatus("Duration must be a number in seconds", true)
 			}
 		} else {
-			// Auto-detect duration from file
 			detected, err := library.DetectDuration(fp)
 			if err != nil || detected <= 0 {
 				return a, a.setStatus("Could not auto-detect duration: please specify duration in seconds", true)
@@ -774,13 +1266,9 @@ func (a *App) updateAddToPlaylist(key string) (tea.Model, tea.Cmd) {
 	pls := a.lib.Playlists
 	switch key {
 	case "up", "k":
-		if a.addToPLCursor > 0 {
-			a.addToPLCursor--
-		}
+		a.addToPLCursor = clampCursor(a.addToPLCursor-1, len(pls))
 	case "down", "j":
-		if a.addToPLCursor < len(pls)-1 {
-			a.addToPLCursor++
-		}
+		a.addToPLCursor = clampCursor(a.addToPLCursor+1, len(pls))
 	case "enter":
 		if len(pls) > 0 && a.addToPLCursor < len(pls) {
 			ok, err := a.lib.AddToPlaylist(pls[a.addToPLCursor].ID, a.addToPLSongID)
@@ -807,9 +1295,30 @@ func (a *App) playFromList(songs []library.Song, idx int) tea.Cmd {
 	if idx < 0 || idx >= len(songs) {
 		return nil
 	}
-	a.queueSongs = make([]library.Song, len(songs))
-	copy(a.queueSongs, songs)
-	a.queueIndex = idx
+	a.origQueueSongs = make([]library.Song, len(songs))
+	copy(a.origQueueSongs, songs)
+
+	if a.shuffleMode && len(songs) > 1 {
+		picked := songs[idx]
+		rest := make([]library.Song, 0, len(songs)-1)
+		for i, s := range songs {
+			if i != idx {
+				rest = append(rest, s)
+			}
+		}
+		r := rand.New(rand.NewSource(time.Now().UnixNano()))
+		r.Shuffle(len(rest), func(i, j int) {
+			rest[i], rest[j] = rest[j], rest[i]
+		})
+		a.queueSongs = append([]library.Song{picked}, rest...)
+		a.queueIndex = 0
+		a.queueCursor = 0
+	} else {
+		a.queueSongs = make([]library.Song, len(songs))
+		copy(a.queueSongs, songs)
+		a.queueIndex = idx
+		a.queueCursor = idx
+	}
 	return a.playCurrent()
 }
 
@@ -820,7 +1329,9 @@ func (a *App) stopPlayback() tea.Cmd {
 	a.pl.Stop()
 	a.nowPlayingSong = nil
 	a.queueSongs = nil
+	a.origQueueSongs = nil
 	a.queueIndex = 0
+	a.queueCursor = 0
 	return a.setStatus("Stopped", false)
 }
 
@@ -843,17 +1354,20 @@ func (a *App) playCurrent() tea.Cmd {
 	if a.queueIndex < 0 || a.queueIndex >= len(a.queueSongs) {
 		return nil
 	}
+	a.queueCursor = a.queueIndex
 	a.playGen++
 	gen := a.playGen
 	song := a.queueSongs[a.queueIndex]
 
-	// Detect if this is a saved online track (URL or ytsearch query)
 	if isURL(song.FilePath) {
 		a.onlineLoading = true
 		s := song
-		return func() tea.Msg {
-			return reDownloadSavedTrack(gen, s)
-		}
+		return tea.Batch(
+			a.beginLoading(),
+			func() tea.Msg {
+				return reDownloadSavedTrack(gen, s)
+			},
+		)
 	}
 
 	if err := validateAudioPath(song.FilePath); err != nil {
@@ -869,10 +1383,9 @@ func (a *App) playCurrent() tea.Cmd {
 	cp := song
 	a.nowPlayingSong = &cp
 	a.prefetchNextTrack()
-	return a.ensureTick()
+	return a.syncLoops()
 }
 
-// isURL checks if a path is a web URL or ytsearch query.
 func isURL(path string) bool {
 	lower := strings.ToLower(strings.TrimSpace(path))
 	return strings.HasPrefix(lower, "http://") ||
@@ -881,7 +1394,6 @@ func isURL(path string) bool {
 		strings.HasPrefix(lower, "ytsearch:")
 }
 
-// reDownloadSavedTrack downloads a saved online track via yt-dlp
 func reDownloadSavedTrack(gen uint64, song library.Song) savedTrackReadyMsg {
 	if err := online.CheckDeps(); err != nil {
 		return savedTrackReadyMsg{gen: gen, err: err}
@@ -893,23 +1405,18 @@ func reDownloadSavedTrack(gen uint64, song library.Song) savedTrackReadyMsg {
 	return savedTrackReadyMsg{gen: gen, tempPath: path, song: song}
 }
 
-// validateAudioPath checks that a file path is a local file with a valid
-// audio extension. Returns a specific, user-friendly error for each case.
 func validateAudioPath(path string) error {
-	// Reject URLs and network paths
 	lower := strings.ToLower(path)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
 		strings.HasPrefix(lower, "\\\\") || strings.HasPrefix(lower, "//") ||
 		strings.Contains(lower, "://") {
 		return fmt.Errorf("URL path — use Online Browse to play streams")
 	}
-	// Check extension
 	validExt := map[string]bool{".mp3": true, ".wav": true, ".flac": true}
 	ext := filepath.Ext(lower)
 	if !validExt[ext] {
 		return fmt.Errorf("unsupported format '%s' (need .mp3, .wav, or .flac)", ext)
 	}
-	// Check file exists
 	if _, err := os.Stat(path); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("file not found — was it moved or deleted?")
@@ -925,21 +1432,17 @@ func (a *App) advanceQueue() tea.Cmd {
 		a.nowPlayingSong = nil
 		return nil
 	}
-
 	if a.loopMode == LoopOne {
 		return a.playCurrent()
 	}
-
 	if a.queueIndex < len(a.queueSongs)-1 {
 		a.queueIndex++
 		return a.playCurrent()
 	}
-
 	if a.loopMode == LoopAll {
 		a.queueIndex = 0
 		return a.playCurrent()
 	}
-
 	a.pl.Stop()
 	a.nowPlayingSong = nil
 	return nil
@@ -963,12 +1466,11 @@ func (a *App) rewindQueue() tea.Cmd {
 	return nil
 }
 
-// ── Online Search (source picker + query input) ───────────────────────────────
+// ── Online Search ─────────────────────────────────────────────────────────────
 
 func (a *App) updateOnlineSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
-	// Auto-focus input when entering the screen
 	if !a.onlineInput.Focused() {
 		switch key {
 		case "enter", "/":
@@ -981,7 +1483,6 @@ func (a *App) updateOnlineSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	// Input is focused
 	switch key {
 	case "esc":
 		a.onlineInput.Blur()
@@ -991,7 +1492,6 @@ func (a *App) updateOnlineSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if q == "" {
 			return a, nil
 		}
-		// If user pasted a playlist / track URL or CSV/JSON export path, route straight to Import
 		if online.LooksLikeImportURL(q) {
 			a.openImportScreen(ScreenOnlineSearch)
 			a.importInput.SetValue(q)
@@ -1003,9 +1503,12 @@ func (a *App) updateOnlineSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.onlineErr = ""
 		a.onlineResults = nil
 		a.screen = ScreenOnlineResults
-		return a, func() tea.Msg {
-			return doOnlineSearch(gen, q)
-		}
+		return a, tea.Batch(
+			a.beginLoading(),
+			func() tea.Msg {
+				return doOnlineSearch(gen, q)
+			},
+		)
 	default:
 		var cmd tea.Cmd
 		a.onlineInput, cmd = a.onlineInput.Update(msg)
@@ -1013,7 +1516,6 @@ func (a *App) updateOnlineSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
-// doOnlineSearch runs in a goroutine and returns onlineResultsMsg
 func doOnlineSearch(gen uint64, query string) tea.Msg {
 	tracks, err := online.YtdlpSearch(query, 10)
 	if err != nil {
@@ -1031,19 +1533,20 @@ func (a *App) updateOnlineResults(key string) (tea.Model, tea.Cmd) {
 			a.playGen++
 			a.onlineLoading = false
 			a.screen = ScreenOnlineSearch
+			a.onlineInput.Focus()
 		}
 		return a, nil
 	}
 
 	switch key {
 	case "up", "k":
-		if a.onlineCursor > 0 {
-			a.onlineCursor--
-		}
+		a.onlineCursor = clampCursor(a.onlineCursor-1, len(a.onlineResults))
 	case "down", "j":
-		if a.onlineCursor < len(a.onlineResults)-1 {
-			a.onlineCursor++
-		}
+		a.onlineCursor = clampCursor(a.onlineCursor+1, len(a.onlineResults))
+	case "home", "g":
+		a.onlineCursor = 0
+	case "end", "G":
+		a.onlineCursor = clampCursor(len(a.onlineResults)-1, len(a.onlineResults))
 	case "enter":
 		if len(a.onlineResults) == 0 || a.onlineCursor >= len(a.onlineResults) {
 			return a, nil
@@ -1053,9 +1556,12 @@ func (a *App) updateOnlineResults(key string) (tea.Model, tea.Cmd) {
 		gen := a.playGen
 		a.onlineLoading = true
 		a.prevScreen = ScreenOnlineResults
-		return a, func() tea.Msg {
-			return playOnlineTrack(gen, track)
-		}
+		return a, tea.Batch(
+			a.beginLoading(),
+			func() tea.Msg {
+				return playOnlineTrack(gen, track)
+			},
+		)
 	case "s", "a":
 		if len(a.onlineResults) > 0 && a.onlineCursor < len(a.onlineResults) {
 			t := a.onlineResults[a.onlineCursor]
@@ -1075,11 +1581,11 @@ func (a *App) updateOnlineResults(key string) (tea.Model, tea.Cmd) {
 	case "esc", "h":
 		a.onlineCursor = 0
 		a.screen = ScreenOnlineSearch
+		a.onlineInput.Focus()
 	}
 	return a, nil
 }
 
-// playOnlineTrack downloads via yt-dlp and returns an onlinePlayReadyMsg
 func playOnlineTrack(gen uint64, track online.OnlineTrack) tea.Msg {
 	path, err := online.YtdlpDownloadTemp(track.StreamURL)
 	return onlinePlayReadyMsg{gen: gen, tempPath: path, track: track, err: err}
@@ -1090,7 +1596,6 @@ func playOnlineTrack(gen uint64, track online.OnlineTrack) tea.Msg {
 func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 	genres := online.Genres
 
-	// ── Results view ──────────────────────────────────────────────────────────
 	if a.recActiveGenre != nil {
 		if a.recLoading {
 			if key == "esc" || key == "h" {
@@ -1103,13 +1608,13 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 		}
 		switch key {
 		case "up", "k":
-			if a.recResCursor > 0 {
-				a.recResCursor--
-			}
+			a.recResCursor = clampCursor(a.recResCursor-1, len(a.recResults))
 		case "down", "j":
-			if a.recResCursor < len(a.recResults)-1 {
-				a.recResCursor++
-			}
+			a.recResCursor = clampCursor(a.recResCursor+1, len(a.recResults))
+		case "home", "g":
+			a.recResCursor = 0
+		case "end", "G":
+			a.recResCursor = clampCursor(len(a.recResults)-1, len(a.recResults))
 		case "enter":
 			if len(a.recResults) > 0 && a.recResCursor < len(a.recResults) {
 				track := a.recResults[a.recResCursor]
@@ -1117,9 +1622,12 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 				gen := a.playGen
 				a.recLoading = true
 				a.prevScreen = ScreenRecommended
-				return a, func() tea.Msg {
-					return playOnlineTrack(gen, track)
-				}
+				return a, tea.Batch(
+					a.beginLoading(),
+					func() tea.Msg {
+						return playOnlineTrack(gen, track)
+					},
+				)
 			}
 		case "s", "a":
 			if len(a.recResults) > 0 && a.recResCursor < len(a.recResults) {
@@ -1147,16 +1655,15 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	// ── Genre picker ──────────────────────────────────────────────────────────
 	switch key {
-	case "up", "k":
-		if a.recCursor > 0 {
-			a.recCursor--
-		}
-	case "down", "j":
-		if a.recCursor < len(genres)-1 {
-			a.recCursor++
-		}
+	case "up", "k", "left":
+		a.recCursor = clampCursor(a.recCursor-1, len(genres))
+	case "down", "j", "right":
+		a.recCursor = clampCursor(a.recCursor+1, len(genres))
+	case "home", "g":
+		a.recCursor = 0
+	case "end", "G":
+		a.recCursor = clampCursor(len(genres)-1, len(genres))
 	case "enter":
 		if a.recCursor < 0 || a.recCursor >= len(genres) {
 			return a, nil
@@ -1169,10 +1676,13 @@ func (a *App) updateRecommended(key string) (tea.Model, tea.Cmd) {
 		a.recErr = ""
 		a.recResults = nil
 		a.recResCursor = 0
-		return a, func() tea.Msg {
-			tracks, err := online.RecommendedSearch(g)
-			return recResultsMsg{gen: gen, tracks: tracks, err: err}
-		}
+		return a, tea.Batch(
+			a.beginLoading(),
+			func() tea.Msg {
+				tracks, err := online.RecommendedSearch(g)
+				return recResultsMsg{gen: gen, tracks: tracks, err: err}
+			},
+		)
 	case "n":
 		if a.nowPlayingSong != nil {
 			a.prevScreen = ScreenRecommended
@@ -1199,7 +1709,7 @@ func (a *App) openImportScreen(returnTo Screen) {
 	a.importInput.SetValue("")
 	a.importInput.Focus()
 	if online.DefaultCookiesFile() != "" && a.importCookieIdx == 0 {
-		a.importCookieIdx = len(cookieBrowserOptions) - 1 // cookies.txt
+		a.importCookieIdx = len(cookieBrowserOptions) - 1
 	}
 	a.screen = ScreenImport
 }
@@ -1242,10 +1752,13 @@ func (a *App) startImportFetch(rawInput string) tea.Cmd {
 	a.importLoading = true
 	a.importErr = ""
 	a.importInput.Blur()
-	return func() tea.Msg {
-		res, err := online.ImportFromInput(rawInput, opts)
-		return importFetchMsg{gen: gen, result: res, err: err}
-	}
+	return tea.Batch(
+		a.beginLoading(),
+		func() tea.Msg {
+			res, err := online.ImportFromInput(rawInput, opts)
+			return importFetchMsg{gen: gen, result: res, err: err}
+		},
+	)
 }
 
 func (a *App) populateImportPreview(res *online.ImportPlaylistResult) {
@@ -1295,12 +1808,12 @@ func (a *App) updateImport(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.importInput.CursorEnd()
 		a.importInput.Focus()
 		if online.DefaultCookiesFile() != "" {
-			a.importCookieIdx = len(cookieBrowserOptions) - 1 // cookies.txt
+			a.importCookieIdx = len(cookieBrowserOptions) - 1
 			a.importErr = ""
 			return a, a.setStatus("Filled YT Music Liked Music (using saved cookies.txt) — press Enter to fetch", false)
 		}
 		if a.importCookieIdx == 0 {
-			a.importCookieIdx = 1 // chrome
+			a.importCookieIdx = 1
 		}
 		a.importErr = ""
 		return a, a.setStatus("Filled YT Music Liked Music — press Ctrl+K to paste DevTools cookies or Tab to pick browser", false)
@@ -1353,13 +1866,13 @@ func (a *App) updateImportPreview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	tracks := a.importResult.Tracks
 	switch key {
 	case "up", "k":
-		if a.importCursor > 0 {
-			a.importCursor--
-		}
+		a.importCursor = clampCursor(a.importCursor-1, len(tracks))
 	case "down", "j":
-		if a.importCursor < len(tracks)-1 {
-			a.importCursor++
-		}
+		a.importCursor = clampCursor(a.importCursor+1, len(tracks))
+	case "home", "g":
+		a.importCursor = 0
+	case "end", "G":
+		a.importCursor = clampCursor(len(tracks)-1, len(tracks))
 	case " ":
 		if len(tracks) > 0 && a.importCursor < len(a.importSelected) {
 			a.importSelected[a.importCursor] = !a.importSelected[a.importCursor]
@@ -1456,7 +1969,6 @@ func (a *App) updateSpotifyAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if online.HasSpotifyAuth() {
 		switch key {
 		case "enter":
-			// Fetch Spotify Liked Songs immediately
 			a.importInput.SetValue("https://open.spotify.com/collection/tracks")
 			a.screen = ScreenImport
 			return a, a.startImportFetch("https://open.spotify.com/collection/tracks")
@@ -1486,11 +1998,14 @@ func (a *App) updateSpotifyAuth(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.spotifyAuthCancel = cancel
 		a.spotifyAuthLoading = true
 		a.spotifyAuthErr = ""
-		return a, func() tea.Msg {
-			defer cancel()
-			_, err := online.StartSpotifyPKCE(ctx, cid)
-			return spotifyAuthDoneMsg{err: err}
-		}
+		return a, tea.Batch(
+			a.beginLoading(),
+			func() tea.Msg {
+				defer cancel()
+				_, err := online.StartSpotifyPKCE(ctx, cid)
+				return spotifyAuthDoneMsg{err: err}
+			},
+		)
 	}
 
 	var cmd tea.Cmd
@@ -1522,7 +2037,7 @@ func (a *App) updateYTCookies(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		a.ytCookiesErr = ""
 		a.importErr = ""
-		a.importCookieIdx = len(cookieBrowserOptions) - 1 // select cookies.txt
+		a.importCookieIdx = len(cookieBrowserOptions) - 1
 		a.screen = ScreenImport
 		q := strings.TrimSpace(a.importInput.Value())
 		if q != "" {

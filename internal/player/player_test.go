@@ -69,3 +69,47 @@ func TestSeekOnStoppedPlayerIsNoop(t *testing.T) {
 		t.Fatalf("state should remain Stopped after seek, got %v", p.GetState())
 	}
 }
+
+func TestAudioAnalyzerSeparatesBassAndTreble(t *testing.T) {
+	const sr = 44100.0
+	const n = 2048
+
+	makeTone := func(freq float64) [][2]float64 {
+		samples := make([][2]float64, n)
+		for i := range samples {
+			v := 0.8 * math.Sin(2*math.Pi*freq*float64(i)/sr)
+			samples[i] = [2]float64{v, v * 0.5}
+		}
+		return samples
+	}
+
+	bass := NewAudioAnalyzer()
+	bass.AnalyzeSamples(makeTone(110), sr)
+	bassSnap := bass.Snapshot(true)
+	if !bassSnap.Active {
+		t.Fatalf("expected active snapshot after feeding samples")
+	}
+	if bassSnap.LeftRMS <= bassSnap.RightRMS {
+		t.Errorf("expected LeftRMS (%v) > RightRMS (%v) for asymmetric stereo input", bassSnap.LeftRMS, bassSnap.RightRMS)
+	}
+
+	lowAvg := (bassSnap.Bands[0] + bassSnap.Bands[1] + bassSnap.Bands[2] + bassSnap.Bands[3]) / 4
+	highAvg := (bassSnap.Bands[18] + bassSnap.Bands[19] + bassSnap.Bands[20] + bassSnap.Bands[21]) / 4
+	if lowAvg <= highAvg {
+		t.Errorf("110Hz tone should energize low bands (%v) more than high bands (%v)", lowAvg, highAvg)
+	}
+
+	treble := NewAudioAnalyzer()
+	treble.AnalyzeSamples(makeTone(6000), sr)
+	trebleSnap := treble.Snapshot(true)
+	tLowAvg := (trebleSnap.Bands[0] + trebleSnap.Bands[1] + trebleSnap.Bands[2] + trebleSnap.Bands[3]) / 4
+	tHighAvg := (trebleSnap.Bands[16] + trebleSnap.Bands[17] + trebleSnap.Bands[18] + trebleSnap.Bands[19]) / 4
+	if tHighAvg <= tLowAvg {
+		t.Errorf("6kHz tone should energize high bands (%v) more than low bands (%v)", tHighAvg, tLowAvg)
+	}
+
+	// Stopped/paused snapshot should report inactive
+	if pausedSnap := treble.Snapshot(false); pausedSnap.Active {
+		t.Errorf("expected inactive snapshot when playing=false")
+	}
+}

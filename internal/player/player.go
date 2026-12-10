@@ -37,14 +37,19 @@ func (s *playSession) close() {
 	s.once.Do(func() { close(s.done) })
 }
 
-// volStreamer wraps a beep.Streamer and applies volume scaling.
+// volStreamer wraps a beep.Streamer, analyzes live PCM samples, and applies volume scaling.
 type volStreamer struct {
-	streamer beep.Streamer
-	volume   float64 // 0.0 to 1.0 (linear user perception scale)
+	streamer   beep.Streamer
+	volume     float64 // 0.0 to 1.0 (linear user perception scale)
+	sampleRate float64
+	analyzer   *AudioAnalyzer
 }
 
 func (v *volStreamer) Stream(samples [][2]float64) (n int, ok bool) {
 	n, ok = v.streamer.Stream(samples)
+	if n > 0 && v.analyzer != nil && v.volume > 0 {
+		v.analyzer.AnalyzeSamples(samples[:n], v.sampleRate)
+	}
 	// Apply cubic curve for perceptually uniform human hearing volume control:
 	// gain = volume^3. 0 -> 0, 0.5 -> 0.125, 1.0 -> 1.0.
 	gain := v.volume * v.volume * v.volume
@@ -78,6 +83,7 @@ type Player struct {
 	currentRate beep.SampleRate
 	volume      float64             // 0.0 (silent) to 1.0 (full)
 	tempFiles   map[string]struct{} // tracks active temp files
+	analyzer    *AudioAnalyzer
 }
 
 var globalPlayer *Player
@@ -91,6 +97,7 @@ func Get() *Player {
 	once.Do(func() {
 		globalPlayer = &Player{
 			tempFiles: make(map[string]struct{}),
+			analyzer:  NewAudioAnalyzer(),
 		}
 	})
 	return globalPlayer
@@ -166,8 +173,10 @@ func (p *Player) playLocked(filePath string) error {
 		p.volume = 0.7
 	}
 	p.volStr = &volStreamer{
-		streamer: p.ctrl,
-		volume:   p.volume,
+		streamer:   p.ctrl,
+		volume:     p.volume,
+		sampleRate: float64(format.SampleRate),
+		analyzer:   p.analyzer,
 	}
 
 	var playableStreamer beep.Streamer = p.volStr
@@ -237,6 +246,9 @@ func (p *Player) stopLocked() {
 	p.state = StateStopped
 	p.currentFile = ""
 	p.pausedAt = 0
+	if p.analyzer != nil {
+		p.analyzer.Reset()
+	}
 }
 
 // State returns current playback state
@@ -430,4 +442,12 @@ func (p *Player) PlayTempFile(path string) error {
 // eviction is managed by the cache cleaner (age and max cache size).
 func (p *Player) PlayCachedFile(path string) error {
 	return p.Play(path)
+}
+
+// AudioMetrics returns the latest real-time FFT spectrum bands and stereo VU levels.
+func (p *Player) AudioMetrics() AudioMetrics {
+	if p.analyzer == nil {
+		return AudioMetrics{}
+	}
+	return p.analyzer.Snapshot(p.IsPlaying())
 }
